@@ -1,9 +1,10 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { DollarSign, RefreshCw } from "lucide-react";
-import { CurrencyInfo } from "@/types";
 import { formatCurrency, convertCurrency, CURRENCIES } from "@/lib/currency";
+import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
+import type { CurrencyInfo } from "@/types";
 
 interface Props {
   currencyInfo: CurrencyInfo | null;
@@ -13,33 +14,54 @@ interface Props {
 const QUICK_AMOUNTS = [10, 50, 100, 500];
 
 export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: Props) {
-  const [conversions, setConversions] = useState<number[]>([]);
   const [customAmount, setCustomAmount] = useState<string>("");
-  const [customResult, setCustomResult] = useState<string>("");
-  const [loading, setLoading] = useState(false);
+  const [conversionState, setConversionState] = useState<{
+    currencyCode: string | null;
+    result: string;
+  }>({ currencyCode: null, result: "" });
+  const [loadingCurrencyCode, setLoadingCurrencyCode] = useState<string | null>(null);
+  const requestGuardRef = useRef(createLatestRequestGuard());
 
-  useEffect(() => {
-    if (!currencyInfo) return;
+  const loading = currencyInfo !== null && loadingCurrencyCode === currencyInfo.code;
 
-    // Calculate quick conversions
-    const results = QUICK_AMOUNTS.map(amount => amount * currencyInfo.rate);
-    setConversions(results);
+  const conversions = useMemo(() => {
+    if (!currencyInfo) return [];
+    return QUICK_AMOUNTS.map((amount) => amount * currencyInfo.rate);
   }, [currencyInfo]);
+
+  // Cancel any in-flight conversion and reset loading spinner when currency switches or unmounts
+  useEffect(() => {
+    const guard = requestGuardRef.current;
+    return () => {
+      guard.cancel();
+      setLoadingCurrencyCode(null);
+    };
+  }, [currencyInfo?.code, userCurrency]);
 
   const handleCustomConvert = async () => {
     if (!customAmount || !currencyInfo) return;
 
-    setLoading(true);
-    try {
-      const amount = parseFloat(customAmount);
-      if (isNaN(amount)) return;
+    const amount = Number.parseFloat(customAmount);
+    if (!Number.isFinite(amount) || amount < 0) return;
 
-      const result = await convertCurrency(amount, userCurrency, currencyInfo.code);
-      setCustomResult(formatCurrency(result, currencyInfo.code));
-    } catch (error) {
-      console.error("Conversion error:", error);
+    const token = requestGuardRef.current.begin();
+    const targetCode = currencyInfo.code;
+    setLoadingCurrencyCode(targetCode);
+    try {
+      const result = await convertCurrency(amount, userCurrency, targetCode, token.signal);
+      if (!token.isCurrent()) {
+        return;
+      }
+      setConversionState({
+        currencyCode: targetCode,
+        result: formatCurrency(result, targetCode),
+      });
+    } catch {
+      // Errors are swallowed gracefully on stale/network failure
     } finally {
-      setLoading(false);
+      if (token.isCurrent()) {
+        setLoadingCurrencyCode(null);
+      }
     }
   };
 
@@ -47,7 +69,11 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
     return null;
   }
 
-  const userCurrencySymbol = CURRENCIES[userCurrency]?.symbol || "$";
+  const userCurrencySymbol = Object.hasOwn(CURRENCIES, userCurrency)
+    ? CURRENCIES[userCurrency].symbol
+    : "$";
+  const customResult =
+    conversionState.currencyCode === currencyInfo.code ? conversionState.result : "";
 
   return (
     <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-100 mb-4">
@@ -94,23 +120,25 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
           </span>
           <input
             type="number"
+            min="0"
+            step="any"
             value={customAmount}
             onChange={(e) => setCustomAmount(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleCustomConvert()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                void handleCustomConvert();
+              }
+            }}
             placeholder="Amount"
             className="w-full pl-7 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-green-500"
           />
         </div>
         <button
-          onClick={handleCustomConvert}
+          onClick={() => void handleCustomConvert()}
           disabled={loading || !customAmount}
           className="px-3 py-2 bg-green-600 text-white rounded-lg disabled:opacity-50 hover:bg-green-700 transition"
         >
-          {loading ? (
-            <RefreshCw className="w-4 h-4 animate-spin" />
-          ) : (
-            <RefreshCw className="w-4 h-4" />
-          )}
+          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
 

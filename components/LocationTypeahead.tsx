@@ -1,30 +1,16 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { MapPin, Loader2, X } from "lucide-react";
-
-interface PhotonFeature {
-  properties: {
-    name?: string;
-    city?: string;
-    state?: string;
-    country?: string;
-    street?: string;
-    housenumber?: string;
-    postcode?: string;
-    osm_value?: string;
-  };
-  geometry: {
-    coordinates: [number, number]; // [lng, lat]
-  };
-}
+import { searchPhotonLocations, type PhotonFeature } from "@/lib/location";
+import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
 
 interface Props {
   value: string;
   onChange: (value: string, coordinates?: { lat: number; lng: number }) => void;
   placeholder: string;
   type: "city" | "address";
-  biasLocation?: { lat: number; lng: number }; // For address search, bias towards city
+  biasLocation?: { lat: number; lng: number };
   icon?: React.ReactNode;
   required?: boolean;
 }
@@ -45,17 +31,34 @@ export default function LocationTypeahead({
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const debounceRef = useRef<NodeJS.Timeout | null>(null);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestGuardRef = useRef(createLatestRequestGuard());
 
-  // Update query when value changes externally
+  // Sync external value changes
   useEffect(() => {
     setQuery(value);
   }, [value]);
 
+  // Cleanup timers and in-flight requests on unmount
+  useEffect(() => {
+    const guard = requestGuardRef.current;
+    return () => {
+      if (debounceRef.current !== null) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      guard.cancel();
+    };
+  }, []);
+
   // Close suggestions when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      if (
+        containerRef.current &&
+        e.target instanceof Node &&
+        !containerRef.current.contains(e.target)
+      ) {
         setShowSuggestions(false);
       }
     };
@@ -63,52 +66,73 @@ export default function LocationTypeahead({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const searchLocations = async (searchQuery: string) => {
-    if (searchQuery.length < 2) {
-      setSuggestions([]);
-      return;
+  const cancelPendingSearch = useCallback(() => {
+    if (debounceRef.current !== null) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
     }
+    requestGuardRef.current.cancel();
+    setIsLoading(false);
+  }, []);
 
-    setIsLoading(true);
-    try {
-      let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(searchQuery)}&limit=5`;
-
-      // Add location bias for address searches
-      if (biasLocation) {
-        url += `&lat=${biasLocation.lat}&lon=${biasLocation.lng}`;
+  const searchLocations = useCallback(
+    async (searchQuery: string) => {
+      if (searchQuery.trim().length < 2) {
+        requestGuardRef.current.cancel();
+        setSuggestions([]);
+        setIsLoading(false);
+        return;
       }
 
-      // Filter by type for cities
-      if (type === "city") {
-        // Photon uses OSM tags - cities are typically place=city or place=town
-        url += "&osm_tag=place:city&osm_tag=place:town&osm_tag=place:village";
+      const token = requestGuardRef.current.begin();
+      setIsLoading(true);
+
+      try {
+        const result = await searchPhotonLocations(searchQuery, {
+          type,
+          biasLocation,
+          signal: token.signal,
+        });
+
+        if (!token.isCurrent()) {
+          return;
+        }
+
+        if (result.ok) {
+          setSuggestions(result.features);
+          setSelectedIndex(-1);
+        } else if (!result.aborted) {
+          setSuggestions([]);
+        }
+      } finally {
+        if (token.isCurrent()) {
+          setIsLoading(false);
+        }
       }
-
-      const response = await fetch(url);
-      const data = await response.json();
-
-      setSuggestions(data.features || []);
-      setSelectedIndex(-1);
-    } catch (error) {
-      console.error("Geocoding error:", error);
-      setSuggestions([]);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+    },
+    [type, biasLocation]
+  );
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newQuery = e.target.value;
     setQuery(newQuery);
-    onChange(newQuery); // Update parent immediately for typing
+    onChange(newQuery);
     setShowSuggestions(true);
 
-    // Debounce API calls
-    if (debounceRef.current) {
+    if (debounceRef.current !== null) {
       clearTimeout(debounceRef.current);
+      debounceRef.current = null;
     }
+
+    if (newQuery.trim().length < 2) {
+      cancelPendingSearch();
+      setSuggestions([]);
+      return;
+    }
+
     debounceRef.current = setTimeout(() => {
-      searchLocations(newQuery);
+      debounceRef.current = null;
+      void searchLocations(newQuery);
     }, 300);
   };
 
@@ -120,22 +144,22 @@ export default function LocationTypeahead({
       if (props.state) parts.push(props.state);
       if (props.country) parts.push(props.country);
       return parts.filter(Boolean).join(", ");
-    } else {
-      // Address format
-      const parts = [];
-      if (props.name) parts.push(props.name);
-      if (props.street) {
-        const street = props.housenumber
-          ? `${props.housenumber} ${props.street}`
-          : props.street;
-        parts.push(street);
-      }
-      if (props.city) parts.push(props.city);
-      return parts.filter(Boolean).join(", ");
     }
+
+    const parts: string[] = [];
+    if (props.name) parts.push(props.name);
+    if (props.street) {
+      const street = props.housenumber
+        ? `${props.housenumber} ${props.street}`
+        : props.street;
+      parts.push(street);
+    }
+    if (props.city) parts.push(props.city);
+    return parts.filter(Boolean).join(", ");
   };
 
   const handleSelectSuggestion = (feature: PhotonFeature) => {
+    cancelPendingSearch();
     const displayText = formatSuggestion(feature);
     const [lng, lat] = feature.geometry.coordinates;
 
@@ -172,9 +196,11 @@ export default function LocationTypeahead({
   };
 
   const handleClear = () => {
+    cancelPendingSearch();
     setQuery("");
     onChange("");
     setSuggestions([]);
+    setShowSuggestions(false);
     inputRef.current?.focus();
   };
 

@@ -132,21 +132,36 @@ const CITY_COUNTRIES: Record<string, string> = {
   "cairo": "egypt", "marrakech": "morocco", "nairobi": "kenya",
 };
 
+function ownLookup<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 /**
  * Get emergency info for a city
  */
 export function getEmergencyInfo(city: string): EmergencyInfo | null {
   const normalizedCity = city.toLowerCase().trim();
+  const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
 
-  // First try to find the country from the city
-  const country = CITY_COUNTRIES[normalizedCity];
-  if (country && EMERGENCY_DATA[country]) {
-    return EMERGENCY_DATA[country];
+  // First try to find the country from the city (exact or "City, Country" primary token)
+  const country = ownLookup(CITY_COUNTRIES, normalizedCity) ?? ownLookup(CITY_COUNTRIES, primarySegment);
+  const countryEmergency = country ? ownLookup(EMERGENCY_DATA, country) : undefined;
+  if (countryEmergency) {
+    return countryEmergency;
   }
 
-  // Try treating the input as a country name
-  if (EMERGENCY_DATA[normalizedCity]) {
-    return EMERGENCY_DATA[normalizedCity];
+  // Try treating the input (or trailing country segment) as a country name
+  const directEmergency = ownLookup(EMERGENCY_DATA, normalizedCity);
+  if (directEmergency) {
+    return directEmergency;
+  }
+  const segments = normalizedCity.split(",").map((s) => s.trim()).filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i];
+    const segEmergency = ownLookup(EMERGENCY_DATA, seg);
+    if (segEmergency) {
+      return segEmergency;
+    }
   }
 
   // Default fallback - most countries use 112 as emergency number
@@ -164,6 +179,7 @@ export function getEmergencyInfo(city: string): EmergencyInfo | null {
  */
 export function getCountryFromCity(city: string): string {
   const normalizedCity = city.toLowerCase().trim();
-  const country = CITY_COUNTRIES[normalizedCity];
+  const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
+  const country = ownLookup(CITY_COUNTRIES, normalizedCity) ?? ownLookup(CITY_COUNTRIES, primarySegment);
   return country ? country.charAt(0).toUpperCase() + country.slice(1) : "Unknown";
 }

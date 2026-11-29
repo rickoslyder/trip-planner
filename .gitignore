@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# formal verification & script caches
+formal/lean/.lake/
+states/
+__pycache__/
+*.pyc

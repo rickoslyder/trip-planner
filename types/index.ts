@@ -1,4 +1,6 @@
-export type TripStyle = 'culture' | 'food' | 'nature' | 'custom';
+import type { CanonicalTripStyle } from "@/lib/state/security-policy";
+
+export type TripStyle = CanonicalTripStyle;
 
 export interface Coordinate {
   lat: number;
@@ -16,8 +18,14 @@ export interface ItineraryStep {
   stops: string[];
   color: string;
   imageUrl?: string;
-  notes?: string; // User's personal notes
-  travelTimeFromPrevious?: string; // e.g., "15 min drive"
+  notes?: string;
+  travelTimeFromPrevious?: string;
+}
+
+export interface ChecklistItem {
+  id: number;
+  text: string;
+  done: boolean;
 }
 
 // Full trip state for save/load
@@ -30,6 +38,24 @@ export interface SavedTrip {
   checklist: ChecklistItem[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CurrentTripState {
+  city: string;
+  basecamp: string;
+  style: TripStyle;
+  itinerary: ItineraryStep[];
+  checklist: ChecklistItem[];
+  savedAt?: string;
+}
+
+export interface SharedTripV1 {
+  v: "v1";
+  city: string;
+  basecamp: string;
+  style: TripStyle;
+  itinerary: ItineraryStep[];
+  checklist: ChecklistItem[];
 }
 
 // Weather data
@@ -70,36 +96,39 @@ export interface GenerateRequest {
   city: string;
   basecamp: string;
   style: TripStyle;
-  customStyle?: string; // User's custom description for personalized itineraries
+  customStyle?: string;
 }
 
 export interface GenerateResponse {
   success: boolean;
   data?: ItineraryStep[];
   error?: string;
+  code?: string;
+}
+
+export type ChatHistoryRole = "user" | "model";
+
+export interface ChatHistoryTurn {
+  role: ChatHistoryRole;
+  parts: { text: string }[];
 }
 
 export interface ChatRequest {
   city: string;
   basecamp: string;
   message: string;
-  history: { role: string; parts: { text: string }[] }[];
-  itinerary?: ItineraryStep[]; // Context about current trip
+  history: ChatHistoryTurn[];
+  itinerary?: ItineraryStep[];
 }
 
 export interface ChatResponse {
   success: boolean;
   message?: string;
   error?: string;
-}
-
-export interface ChecklistItem {
-  id: number;
-  text: string;
-  done: boolean;
+  code?: string;
 }
 
 export interface ChatMessage {
-  role: 'user' | 'ai';
+  role: "user" | "ai";
   text: string;
 }
