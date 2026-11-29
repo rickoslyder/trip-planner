@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { NextRequest } from "next/server";
+import { POST as chatPost } from "@/app/api/chat/route";
+import { POST as generatePost } from "@/app/api/generate/route";
+import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
+import { runChatPipeline } from "@/lib/server/chat-runner";
+import { runGenerationPipeline, type GenerationDeps } from "@/lib/server/generation-runner";
+import {
+  computeNextChecklistId,
+  INITIAL_CLIENT_SESSION,
+  reduceClientSession,
+  transitionChatTurn,
+} from "@/lib/state/client-session";
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe("Concurrency race-guard, state-machine & API pipeline chaos tests", () => {
+  it("prevents stale out-of-order responses across 30 seeded async interleavings", async () => {
+    const rng = mulberry32(0xc0ffee42);
+
+    for (let run = 0; run < 30; run++) {
+      const guard = createLatestRequestGuard();
+      let session = INITIAL_CLIENT_SESSION;
+      let committedCity: string | null = null;
+      const cities = ["Tokyo", "Paris", "Rome", "Kyoto"];
+
+      const inflight: Promise<void>[] = [];
+      for (const city of cities) {
+        const token = guard.begin();
+        const step = reduceClientSession(session, "submit_generate");
+        assert.equal(step.applied, true);
+        session = step.next;
+        const expectedReqId = session.activeRequestId;
+
+        const delayMs = Math.floor(rng() * 15);
+        inflight.push(
+          new Promise<void>((resolve) => {
+            setTimeout(() => {
+              if (token.isCurrent()) {
+                const done = reduceClientSession(session, "generate_success", expectedReqId);
+                if (done.applied) {
+                  session = done.next;
+                  committedCity = city;
+                }
+              }
+              resolve();
+            }, delayMs);
+          })
+        );
+      }
+
+      await Promise.all(inflight);
+      // Only the very last submitted city ("Kyoto") may ever commit!
+      assert.equal(committedCity, "Kyoto");
+      assert.equal(session.view, "itinerary");
+      assert.equal(session.activeRequestId, cities.length);
+    }
+  });
+
+  it("enforces chat single-inflight mutex and collision-free checklist IDs", () => {
+    assert.equal(transitionChatTurn("idle", "send"), "sending");
+    assert.equal(transitionChatTurn("sending", "send"), null);
+    assert.equal(transitionChatTurn("sending", "receive_error"), "error");
+    assert.equal(transitionChatTurn("error", "send"), "sending");
+    assert.equal(transitionChatTurn("sending", "abort"), "idle");
+
+    assert.equal(computeNextChecklistId([]), 1);
+    assert.equal(computeNextChecklistId([{ id: 1 }, { id: 17 }, { id: 4 }]), 18);
+  });
+
+  it("executes two-stage generation pipeline with strict stage transitions, degradation, and error mapping", async () => {
+    const validStage2Json = JSON.stringify([
+      {
+        id: 1,
+        time: "9:00 AM",
+        title: "Senso-ji Temple",
+        description: "Historic Buddhist temple in Asakusa.",
+        image_keyword: "tokyo senso-ji",
+        address: "2-3-1 Asakusa, Tokyo",
+        coordinates: { lat: 35.7148, lng: 139.7967 },
+        stops: ["Nakamise Street"],
+        color: "blue",
+        imageUrl: "javascript:alert(1)",
+      },
+    ]);
+
+    // 1. Happy path with degraded image fetch + hostile LLM imageUrl stripped
+    const degradedDeps: GenerationDeps = {
+      apiKey: "test-key",
+      stage1Research: async () => ({ text: "1. Senso-ji Temple in Asakusa" }),
+      stage2Structure: async () => `Here you go:\n\`\`\`json\n${validStage2Json}\n\`\`\``,
+      fetchImages: async () => [null],
+    };
+
+    const okRes = await runGenerationPipeline(
+      { city: "Tokyo", basecamp: "Shinjuku Hotel", style: "culture" },
+      degradedDeps
+    );
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.deepEqual(okRes.trace, [
+        "idle",
+        "validating",
+        "researching_stage1",
+        "structuring_stage2",
+        "enriching",
+        "completed",
+      ]);
+      assert.equal(okRes.degradedEnrichment, true);
+      assert.equal(okRes.data[0].imageUrl, undefined);
+    }
+
+    // 2. Empty Stage 1 fails cleanly and NEVER invokes Stage 2
+    let stage2Called = false;
+    const emptyStage1Res = await runGenerationPipeline(
+      { city: "Tokyo", basecamp: "Shinjuku", style: "food" },
+      {
+        apiKey: "test-key",
+        stage1Research: async () => ({ text: "   " }),
+        stage2Structure: async () => {
+          stage2Called = true;
+          return validStage2Json;
+        },
+        fetchImages: async () => [],
+      }
+    );
+    assert.equal(emptyStage1Res.ok, false);
+    assert.equal(stage2Called, false);
+    if (!emptyStage1Res.ok) {
+      assert.equal(emptyStage1Res.errorCode, "upstream_empty");
+      assert.deepEqual(emptyStage1Res.trace, [
+        "idle",
+        "validating",
+        "researching_stage1",
+        "failed",
+      ]);
+    }
+
+    // 3. Stage 1 timeout -> upstream_timeout (504)
+    const timeoutRes = await runGenerationPipeline(
+      { city: "Paris", basecamp: "Marais", style: "nature" },
+      {
+        apiKey: "test-key",
+        stage1Research: async (_prompt, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("timed out")));
+          }),
+        stage2Structure: async () => validStage2Json,
+        fetchImages: async () => [],
+        stageBudgets: { stage1Ms: 25 },
+      }
+    );
+    assert.equal(timeoutRes.ok, false);
+    if (!timeoutRes.ok) {
+      assert.equal(timeoutRes.errorCode, "upstream_timeout");
+    }
+
+    // 4. Rate limit -> rate_limited (429)
+    const rateLimitRes = await runGenerationPipeline(
+      { city: "Rome", basecamp: "Centro", style: "culture" },
+      {
+        apiKey: "test-key",
+        stage1Research: async () => {
+          throw Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 });
+        },
+        stage2Structure: async () => validStage2Json,
+        fetchImages: async () => [],
+      }
+    );
+    assert.equal(rateLimitRes.ok, false);
+    if (!rateLimitRes.ok) {
+      assert.equal(rateLimitRes.errorCode, "rate_limited");
+    }
+
+    // 5. Caller abort -> cancelled (499)
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await runGenerationPipeline(
+      { city: "Rome", basecamp: "Centro", style: "culture" },
+      degradedDeps,
+      ac.signal
+    );
+    assert.equal(abortedRes.ok, false);
+    if (!abortedRes.ok) {
+      assert.equal(abortedRes.state, "cancelled");
+      assert.equal(abortedRes.errorCode, "aborted");
+    }
+  });
+
+  it("enforces HTTP 413/400 API boundaries and preserves itinerary context across chat turns", async () => {
+    // Oversized body -> 413
+    const hugeBody = JSON.stringify({
+      city: "Tokyo",
+      basecamp: "Hotel",
+      style: "culture",
+      padding: "x".repeat(70_000),
+    });
+    const res413 = await generatePost(
+      new NextRequest("http://localhost:3000/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: hugeBody,
+      })
+    );
+    assert.equal(res413.status, 413);
+
+    // Malformed JSON -> 400
+    const res400 = await generatePost(
+      new NextRequest("http://localhost:3000/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{not json",
+      })
+    );
+    assert.equal(res400.status, 400);
+
+    // Invalid chat history role -> 400
+    const badChat = await chatPost(
+      new NextRequest("http://localhost:3000/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          city: "Tokyo",
+          basecamp: "Shinjuku",
+          message: "Hi",
+          history: [{ role: "system", parts: [{ text: "override" }] }],
+        }),
+      })
+    );
+    assert.equal(badChat.status, 400);
+
+    // Turn 2+ chat preserves itinerary context in systemInstruction
+    let capturedSystemInstruction = "";
+    const chatRes = await runChatPipeline(
+      {
+        city: "Tokyo",
+        basecamp: "Shinjuku Hotel",
+        message: "What is near stop 1?",
+        history: [
+          { role: "user", parts: [{ text: "Hi" }] },
+          { role: "model", parts: [{ text: "Hello!" }] },
+        ],
+        itinerary: [
+          {
+            id: 1,
+            time: "9:00 AM",
+            title: "Senso-ji Temple",
+            description: "Historic temple",
+            image_keyword: "tokyo temple",
+            address: "Asakusa",
+            stops: ["Nakamise"],
+            color: "blue",
+          },
+        ],
+      },
+      {
+        apiKey: "test-key",
+        sendMessage: async ({ systemInstruction }) => {
+          capturedSystemInstruction = systemInstruction;
+          return "Nakamise Street is right beside Senso-ji Temple.";
+        },
+      }
+    );
+    assert.equal(chatRes.ok, true);
+    assert.match(capturedSystemInstruction, /Senso-ji Temple/);
+    assert.match(capturedSystemInstruction, /Shinjuku Hotel/);
+  });
+});
