@@ -103,9 +103,10 @@ export function getStorageVersion(): number {
 }
 
 function bumpStorageVersion(): number {
-  const next = getStorageVersion() + 1;
-  safeWriteRaw(STORAGE_VERSION_KEY, String(next));
-  return next;
+  const current = getStorageVersion();
+  const next = current + 1;
+  const written = safeWriteRaw(STORAGE_VERSION_KEY, String(next));
+  return written.ok ? next : current;
 }
 
 function generateId(): string {
@@ -154,7 +155,10 @@ export function getSavedTrips(): SavedTrip[] {
   return validTrips;
 }
 
-function writeTripsWithQuotaRecovery(trips: SavedTrip[]): StorageWriteResult {
+function writeTripsWithQuotaRecovery(
+  trips: SavedTrip[],
+  protectedTripId?: string
+): StorageWriteResult {
   const capped = trips.slice(0, DOMAIN_BOUNDS.maxSavedTrips);
   let candidate = capped;
   let trimmedCount = 0;
@@ -174,8 +178,27 @@ function writeTripsWithQuotaRecovery(trips: SavedTrip[]): StorageWriteResult {
         error: writeAttempt.error,
       };
     }
-    // Evict oldest trip and retry
-    candidate = candidate.slice(0, candidate.length - 1);
+
+    // Evict the oldest OTHER trip (never evict the trip currently being saved/updated)
+    let evictIndex = -1;
+    for (let i = candidate.length - 1; i >= 0; i--) {
+      if (protectedTripId === undefined || candidate[i].id !== protectedTripId) {
+        evictIndex = i;
+        break;
+      }
+    }
+
+    if (evictIndex === -1) {
+      return {
+        ok: false,
+        quotaExceeded: true,
+        trimmedCount,
+        version: getStorageVersion(),
+        error: writeAttempt.error,
+      };
+    }
+
+    candidate = [...candidate.slice(0, evictIndex), ...candidate.slice(evictIndex + 1)];
     trimmedCount += 1;
   }
 
@@ -190,7 +213,8 @@ function writeTripsWithQuotaRecovery(trips: SavedTrip[]): StorageWriteResult {
 }
 
 /**
- * Save a new trip with quota recovery metadata.
+ * Save a new trip with strict schema validation and quota recovery metadata.
+ * Never persists an unvalidated or unsanitized trip object.
  */
 export function saveTripSafe(
   city: string,
@@ -214,10 +238,20 @@ export function saveTripSafe(
   };
 
   const validated = SavedTripSchema.safeParse(candidateTrip);
-  const safeTrip = validated.success ? validated.data : candidateTrip;
+  if (!validated.success) {
+    return {
+      trip: candidateTrip,
+      write: {
+        ok: false,
+        version: getStorageVersion(),
+        error: "Trip failed schema validation",
+      },
+    };
+  }
 
+  const safeTrip = validated.data;
   const updatedList = [safeTrip, ...trips].slice(0, DOMAIN_BOUNDS.maxSavedTrips);
-  const write = writeTripsWithQuotaRecovery(updatedList);
+  const write = writeTripsWithQuotaRecovery(updatedList, safeTrip.id);
   return { trip: safeTrip, write };
 }
 
@@ -235,7 +269,8 @@ export function saveTrip(
 }
 
 /**
- * Update an existing trip.
+ * Update an existing trip. Protects the updated trip from quota eviction and
+ * returns null if schema validation or storage persistence fails.
  */
 export function updateTrip(
   id: string,
@@ -258,12 +293,15 @@ export function updateTrip(
   }
 
   trips[index] = validated.data;
-  writeTripsWithQuotaRecovery(trips);
-  return trips[index];
+  const write = writeTripsWithQuotaRecovery(trips, id);
+  if (!write.ok) {
+    return null;
+  }
+  return validated.data;
 }
 
 /**
- * Delete a saved trip.
+ * Delete a saved trip. Returns false if the trip was missing or persistence failed.
  */
 export function deleteTrip(id: string): boolean {
   const trips = getSavedTrips();
@@ -273,11 +311,15 @@ export function deleteTrip(id: string): boolean {
 
   if (filtered.length === 0) {
     const cleared = safeWriteRaw(STORAGE_KEY, "[]");
-    if (cleared.ok) bumpStorageVersion();
-  } else {
-    writeTripsWithQuotaRecovery(filtered);
+    if (!cleared.ok) {
+      return false;
+    }
+    bumpStorageVersion();
+    return true;
   }
-  return true;
+
+  const write = writeTripsWithQuotaRecovery(filtered);
+  return write.ok;
 }
 
 /**

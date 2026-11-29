@@ -29,33 +29,116 @@ export class StageAbortError extends Error {
 
 export type BoundedBodyResult =
   | { readonly ok: true; readonly data: unknown }
-  | { readonly ok: false; readonly errorCode: "payload_too_large" | "invalid_json" };
+  | { readonly ok: false; readonly errorCode: "payload_too_large" | "invalid_json" | "aborted" };
+
+function isAbortLikeError(error: unknown): boolean {
+  if (error instanceof StageAbortError) {
+    return true;
+  }
+  if (error && typeof error === "object") {
+    const name = Reflect.get(error, "name");
+    const code = Reflect.get(error, "code");
+    if (name === "AbortError" || code === "ABORT_ERR") {
+      return true;
+    }
+  }
+  return error instanceof Error && error.message.toLowerCase().includes("abort");
+}
 
 /**
- * Read and parse an incoming NextRequest JSON body with strict byte cap
+ * Read and parse an incoming NextRequest JSON body with strict streaming byte cap,
+ * early stream cancellation on overflow, abort classification (499),
  * and prototype-pollution protection.
  */
 export async function readBoundedJsonBody(
   request: NextRequest,
   maxBytes = DOMAIN_BOUNDS.maxApiBodyBytes
 ): Promise<BoundedBodyResult> {
+  const signal = request.signal;
+  if (signal?.aborted) {
+    await request.body?.cancel().catch(() => undefined);
+    return { ok: false, errorCode: "aborted" };
+  }
+
   const contentLengthHeader = request.headers.get("content-length");
   if (contentLengthHeader) {
     const declared = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      await request.body?.cancel().catch(() => undefined);
       return { ok: false, errorCode: "payload_too_large" };
     }
   }
 
   let rawText: string;
-  try {
-    rawText = await request.text();
-  } catch {
-    return { ok: false, errorCode: "invalid_json" };
-  }
 
-  if (utf8ByteLength(rawText) > maxBytes) {
-    return { ok: false, errorCode: "payload_too_large" };
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    let totalBytes = 0;
+
+    const onSignalAbort = () => {
+      void reader.cancel(signal?.reason).catch(() => undefined);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel(signal.reason).catch(() => undefined);
+          return { ok: false, errorCode: "aborted" };
+        }
+
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, errorCode: "payload_too_large" };
+          }
+          chunks.push(decoder.decode(value, { stream: true }));
+        }
+      }
+
+      if (signal?.aborted) {
+        return { ok: false, errorCode: "aborted" };
+      }
+
+      chunks.push(decoder.decode());
+      rawText = chunks.join("");
+    } catch (error) {
+      await reader.cancel().catch(() => undefined);
+      if (signal?.aborted || isAbortLikeError(error)) {
+        return { ok: false, errorCode: "aborted" };
+      }
+      return { ok: false, errorCode: "invalid_json" };
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onSignalAbort);
+      }
+      reader.releaseLock();
+    }
+  } else if (request.body === null) {
+    return { ok: false, errorCode: "invalid_json" };
+  } else {
+    try {
+      rawText = await request.text();
+    } catch (error) {
+      if (signal?.aborted || isAbortLikeError(error)) {
+        return { ok: false, errorCode: "aborted" };
+      }
+      return { ok: false, errorCode: "invalid_json" };
+    }
+
+    if (utf8ByteLength(rawText) > maxBytes) {
+      return { ok: false, errorCode: "payload_too_large" };
+    }
   }
 
   const parsed = safeJsonParse(rawText, maxBytes);
@@ -77,6 +160,9 @@ export async function runWithStageBudget<T>(
 ): Promise<T> {
   if (signal?.aborted) {
     throw new StageAbortError();
+  }
+  if (budgetMs <= 0) {
+    throw new StageTimeoutError(stageName, budgetMs);
   }
 
   const stageController = new AbortController();

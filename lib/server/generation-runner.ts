@@ -16,6 +16,7 @@ import {
   type PipelineErrorCode,
   type PipelineState,
 } from "@/lib/state/generation-pipeline";
+import { DOMAIN_BOUNDS } from "@/lib/state/security-policy";
 import { GenerateRequestSchema, parseItineraryResponse } from "@/lib/validation";
 import type { ItineraryStep } from "@/types";
 
@@ -40,9 +41,11 @@ export interface GenerationDeps {
     signal: AbortSignal
   ) => Promise<(string | null)[]>;
   readonly stageBudgets?: {
+    readonly validatingMs?: number;
     readonly stage1Ms?: number;
     readonly stage2Ms?: number;
     readonly enrichingMs?: number;
+    readonly totalMs?: number;
   };
 }
 
@@ -91,7 +94,7 @@ export function createDefaultGenerationDeps(apiKey: string | undefined): Generat
 
   return {
     apiKey,
-    async stage1Research(prompt) {
+    async stage1Research(prompt, signal) {
       if (!ai) {
         throw new Error("Missing API key");
       }
@@ -100,6 +103,7 @@ export function createDefaultGenerationDeps(apiKey: string | undefined): Generat
         contents: prompt,
         config: {
           tools: [{ googleMaps: {} }],
+          abortSignal: signal,
         },
       });
       return {
@@ -107,7 +111,7 @@ export function createDefaultGenerationDeps(apiKey: string | undefined): Generat
         grounding: extractGroundingSummary(response),
       };
     },
-    async stage2Structure(prompt) {
+    async stage2Structure(prompt, signal) {
       if (!ai) {
         throw new Error("Missing API key");
       }
@@ -116,6 +120,7 @@ export function createDefaultGenerationDeps(apiKey: string | undefined): Generat
         contents: prompt,
         config: {
           responseMimeType: "application/json",
+          abortSignal: signal,
         },
       });
       return response.text ?? "";
@@ -126,11 +131,12 @@ export function createDefaultGenerationDeps(apiKey: string | undefined): Generat
   };
 }
 
-function buildGroundingPrompt(city: string, basecamp: string, styleDescription: string): string {
+export function buildGroundingPrompt(city: string, basecamp: string, styleDescription: string): string {
+  const targetStops = DOMAIN_BOUNDS.targetStops;
   return `
 Create a 1-day itinerary for a trip to ${city}, focusing on ${styleDescription}, starting from "${basecamp}".
 
-Recommend exactly 4 real places to visit. For each place, provide:
+Recommend exactly ${targetStops} real places to visit. For each place, provide:
 - The exact name of the place
 - A 2-3 sentence description
 - The full street address
@@ -142,14 +148,15 @@ Use accurate, real information from Google Maps. Only recommend places that actu
   `.trim();
 }
 
-function buildJsonPrompt(groundedText: string): string {
+export function buildJsonPrompt(groundedText: string): string {
+  const targetStops = DOMAIN_BOUNDS.targetStops;
   return `
 Convert the following trip itinerary into a JSON array.
 
 Input itinerary:
 ${groundedText}
 
-Output format - Return ONLY a valid JSON array with exactly 4 objects:
+Output format - Return ONLY a valid JSON array with exactly ${targetStops} objects:
 [
   {
     "id": 1,
@@ -166,7 +173,7 @@ Output format - Return ONLY a valid JSON array with exactly 4 objects:
 ]
 
 Rules:
-- id: sequential 1-4
+- id: sequential 1-${targetStops}
 - time: spread throughout day starting 9:00 AM
 - color: use different colors (blue, orange, purple, red, green, indigo)
 - travelTimeFromPrevious: omit for first stop, include for others
@@ -176,23 +183,30 @@ Rules:
 }
 
 function parseStage2Json(responseText: string): unknown | null {
-  const cleanJson = responseText
-    .replace(/```json/gi, "")
-    .replace(/```/g, "")
-    .trim();
+  const trimmed = responseText.trim();
+  if (!trimmed) return null;
 
-  if (!cleanJson) return null;
-
-  const direct = safeJsonParse(cleanJson, 256 * 1024);
+  const direct = safeJsonParse(trimmed, 256 * 1024);
   if (direct.ok) {
     return direct.value;
   }
 
-  const extracted = extractBalancedJsonArray(cleanJson);
-  if (!extracted) return null;
+  const extracted = extractBalancedJsonArray(trimmed, 256 * 1024);
+  if (extracted !== null) {
+    const extractedParsed = safeJsonParse(extracted, 256 * 1024);
+    if (extractedParsed.ok) {
+      return extractedParsed.value;
+    }
+  }
 
-  const extractedParsed = safeJsonParse(extracted, 256 * 1024);
-  return extractedParsed.ok ? extractedParsed.value : null;
+  const cleanJson = trimmed
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  if (!cleanJson) return null;
+
+  const cleanDirect = safeJsonParse(cleanJson, 256 * 1024);
+  return cleanDirect.ok ? cleanDirect.value : null;
 }
 
 /**
@@ -203,6 +217,16 @@ export async function runGenerationPipeline(
   deps: GenerationDeps,
   signal?: AbortSignal
 ): Promise<GenerationPipelineResult> {
+  const pipelineStartedAt = Date.now();
+  const totalBudget = deps.stageBudgets?.totalMs ?? STAGE_BUDGET_MS.total;
+  const validatingBudget = deps.stageBudgets?.validatingMs ?? STAGE_BUDGET_MS.validating;
+  const stage1Budget = deps.stageBudgets?.stage1Ms ?? STAGE_BUDGET_MS.researching_stage1;
+  const stage2Budget = deps.stageBudgets?.stage2Ms ?? STAGE_BUDGET_MS.structuring_stage2;
+  const enrichBudget = deps.stageBudgets?.enrichingMs ?? STAGE_BUDGET_MS.enriching;
+
+  const remainingStageBudget = (stageBudgetMs: number): number =>
+    Math.min(stageBudgetMs, totalBudget - (Date.now() - pipelineStartedAt));
+
   let state: PipelineState = "idle";
   const trace: PipelineState[] = [state];
 
@@ -218,8 +242,25 @@ export async function runGenerationPipeline(
     return { ok: false, state: "cancelled", errorCode: "aborted", trace };
   }
 
-  // Validate input schema
-  const validatedInput = GenerateRequestSchema.safeParse(rawBody);
+  // Validate input schema under STAGE_BUDGET_MS.validating & STAGE_BUDGET_MS.total
+  let validatedInput: ReturnType<typeof GenerateRequestSchema.safeParse>;
+  try {
+    validatedInput = await runWithStageBudget(
+      "validating",
+      remainingStageBudget(validatingBudget),
+      signal,
+      async () => GenerateRequestSchema.safeParse(rawBody)
+    );
+  } catch (error) {
+    const errorCode = classifyUpstreamException(error);
+    if (errorCode === "aborted") {
+      advance("abort");
+      return { ok: false, state: "cancelled", errorCode, trace };
+    }
+    advance("validation_failed");
+    return { ok: false, state: "failed", errorCode, trace };
+  }
+
   if (!validatedInput.success) {
     advance("validation_failed");
     const firstIssue = validatedInput.error.issues[0];
@@ -249,16 +290,13 @@ export async function runGenerationPipeline(
 
   const { city, basecamp, style, customStyle } = validatedInput.data;
   const styleDescription = style === "custom" && customStyle ? customStyle : style;
-  const stage1Budget = deps.stageBudgets?.stage1Ms ?? STAGE_BUDGET_MS.researching_stage1;
-  const stage2Budget = deps.stageBudgets?.stage2Ms ?? STAGE_BUDGET_MS.structuring_stage2;
-  const enrichBudget = deps.stageBudgets?.enrichingMs ?? STAGE_BUDGET_MS.enriching;
 
   // STAGE 1: Grounded place recommendations
   let groundedText: string;
   try {
     const stage1Result = await runWithStageBudget(
       "researching_stage1",
-      stage1Budget,
+      remainingStageBudget(stage1Budget),
       signal,
       (stageSignal) =>
         deps.stage1Research(buildGroundingPrompt(city, basecamp, styleDescription), stageSignal)
@@ -286,7 +324,7 @@ export async function runGenerationPipeline(
   try {
     stage2Text = await runWithStageBudget(
       "structuring_stage2",
-      stage2Budget,
+      remainingStageBudget(stage2Budget),
       signal,
       (stageSignal) => deps.stage2Structure(buildJsonPrompt(groundedText), stageSignal)
     );
@@ -326,8 +364,11 @@ export async function runGenerationPipeline(
   let degradedEnrichment = false;
 
   try {
-    imageUrls = await runWithStageBudget("enriching", enrichBudget, signal, (stageSignal) =>
-      deps.fetchImages(validatedSteps, stageSignal)
+    imageUrls = await runWithStageBudget(
+      "enriching",
+      remainingStageBudget(enrichBudget),
+      signal,
+      (stageSignal) => deps.fetchImages(validatedSteps, stageSignal)
     );
     degradedEnrichment = imageUrls.some((url) => url === null);
   } catch (error) {

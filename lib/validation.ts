@@ -6,6 +6,68 @@
 import { z } from "zod";
 import { sanitizeImageUrl } from "@/lib/primitives/safe-url";
 import { DOMAIN_BOUNDS, TRIP_STYLES } from "@/lib/state/security-policy";
+import type { ChatHistoryTurn } from "@/types";
+
+export const MAX_CHAT_HISTORY_ENTRY_CHARS = DOMAIN_BOUNDS.maxChatMessageLength * 2;
+
+/**
+ * Truncate text to at most `maxChars` UTF-16 code units without splitting a surrogate pair.
+ */
+export function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return "";
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Bound chat history to `DOMAIN_BOUNDS.maxChatHistoryTurns` newest turns,
+ * truncating every part to `MAX_CHAT_HISTORY_ENTRY_CHARS` (4,000 chars) and
+ * guaranteeing the resulting window starts on a `"user"` turn.
+ */
+export function boundChatHistory(history: readonly ChatHistoryTurn[]): ChatHistoryTurn[] {
+  const sanitized: ChatHistoryTurn[] = [];
+  for (const turn of history) {
+    if (turn.role !== "user" && turn.role !== "model") continue;
+    const boundedParts = turn.parts
+      .slice(0, 4)
+      .map((part) => ({ text: truncateText(part.text, MAX_CHAT_HISTORY_ENTRY_CHARS) }))
+      .filter((part) => part.text.length > 0);
+    if (boundedParts.length === 0) continue;
+    sanitized.push({ role: turn.role, parts: boundedParts });
+  }
+
+  let windowed = sanitized.slice(-DOMAIN_BOUNDS.maxChatHistoryTurns);
+  while (windowed.length > 0 && windowed[0].role !== "user") {
+    windowed = windowed.slice(1);
+  }
+  return windowed;
+}
+
+/**
+ * Append a user/model exchange to chat history while preserving schema turn & char bounds.
+ */
+export function appendBoundedChatExchange(
+  prev: readonly ChatHistoryTurn[],
+  userMsg: string,
+  modelReply: string
+): ChatHistoryTurn[] {
+  const next: ChatHistoryTurn[] = [...prev];
+  const boundedUser = truncateText(userMsg.trim(), MAX_CHAT_HISTORY_ENTRY_CHARS);
+  const boundedModel = truncateText(modelReply.trim(), MAX_CHAT_HISTORY_ENTRY_CHARS);
+
+  if (boundedUser.length > 0) {
+    next.push({ role: "user", parts: [{ text: boundedUser }] });
+  }
+  if (boundedModel.length > 0) {
+    next.push({ role: "model", parts: [{ text: boundedModel }] });
+  }
+  return boundChatHistory(next);
+}
 
 // Helper to convert null to undefined for optional fields returned by LLMs
 const nullToUndefined = <T>(schema: z.ZodType<T>) =>

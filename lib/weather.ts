@@ -5,10 +5,11 @@
 
 import { z } from "zod";
 import { fetchExternalJson } from "@/lib/primitives/http";
+import { EXTERNAL_FETCH_HOST_GROUPS } from "@/lib/state/security-policy";
 import type { WeatherData } from "@/types";
 
-const GEOCODING_ALLOWED_HOSTS = ["geocoding-api.open-meteo.com"] as const;
-const FORECAST_ALLOWED_HOSTS = ["api.open-meteo.com"] as const;
+const GEOCODING_ALLOWED_HOSTS = EXTERNAL_FETCH_HOST_GROUPS.openMeteoGeocoding;
+const FORECAST_ALLOWED_HOSTS = EXTERNAL_FETCH_HOST_GROUPS.openMeteoForecast;
 const WEATHER_TIMEOUT_MS = 8000;
 const WEATHER_MAX_BYTES = 128 * 1024;
 
@@ -133,10 +134,13 @@ async function fetchForecastByCoords(
   }
 
   const data = parsed.data;
-  const weatherInfo = WEATHER_CODES[data.current.weather_code] || {
-    condition: "Unknown",
-    icon: "cloud",
-  };
+  const currentCode = data.current.weather_code;
+  const weatherInfo = Object.hasOwn(WEATHER_CODES, currentCode)
+    ? WEATHER_CODES[currentCode]
+    : {
+        condition: "Unknown",
+        icon: "cloud",
+      };
 
   const count = Math.min(
     5,
@@ -148,11 +152,15 @@ async function fetchForecastByCoords(
 
   const forecast: WeatherData["forecast"] = [];
   for (let i = 0; i < count; i++) {
+    const dailyCode = data.daily.weather_code[i];
+    const dailyInfo = Object.hasOwn(WEATHER_CODES, dailyCode)
+      ? WEATHER_CODES[dailyCode]
+      : undefined;
     forecast.push({
       date: data.daily.time[i],
       high: Math.round(data.daily.temperature_2m_max[i]),
       low: Math.round(data.daily.temperature_2m_min[i]),
-      condition: WEATHER_CODES[data.daily.weather_code[i]]?.condition || "Unknown",
+      condition: dailyInfo?.condition || "Unknown",
     });
   }
 

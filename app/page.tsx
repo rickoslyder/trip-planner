@@ -5,7 +5,7 @@ import { Rocket, Undo, Hotel, MapPin, MessageCircle } from "lucide-react";
 import SetupForm from "@/components/SetupForm";
 import ItineraryView from "@/components/ItineraryView";
 import ChatModal from "@/components/ChatModal";
-import WeatherWidget from "@/components/WeatherWidget";
+import WeatherWidget, { type WeatherWidgetStatus } from "@/components/WeatherWidget";
 import CurrencyWidget from "@/components/CurrencyWidget";
 import EmergencyInfo from "@/components/EmergencyInfo";
 import TripActions from "@/components/TripActions";
@@ -16,7 +16,11 @@ import { getGoogleMapsSearchLink } from "@/lib/deeplinks";
 import { getEmergencyInfo } from "@/lib/emergency";
 import { generateItinerary } from "@/lib/gemini";
 import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
-import { copyToClipboard, extractSharedTripFromLocation } from "@/lib/share";
+import {
+  buildCleanUrlWithoutTripParam,
+  copyToClipboard,
+  extractSharedTripFromLocation,
+} from "@/lib/share";
 import {
   computeNextChecklistId,
   INITIAL_CLIENT_SESSION,
@@ -24,6 +28,7 @@ import {
   type ClientSessionEvent,
   type ClientSessionState,
 } from "@/lib/state/client-session";
+import { DOMAIN_BOUNDS } from "@/lib/state/security-policy";
 import {
   clearCurrentTrip,
   deleteTrip,
@@ -31,6 +36,7 @@ import {
   loadCurrentTrip,
   saveCurrentTripSafe,
   saveTripSafe,
+  type StorageWriteResult,
 } from "@/lib/storage";
 import { fetchWeatherAndTimezone } from "@/lib/weather";
 import type {
@@ -73,6 +79,7 @@ export default function Home() {
 
   // Widget state
   const [weather, setWeather] = useState<WeatherData | null>(null);
+  const [weatherStatus, setWeatherStatus] = useState<WeatherWidgetStatus>("loading");
   const [timezone, setTimezone] = useState<string | null>(null);
   const [currencyInfo, setCurrencyInfo] = useState<CurrencyInfo | null>(null);
   const [emergencyInfo, setEmergencyInfo] = useState<EmergencyInfoType | null>(null);
@@ -106,6 +113,7 @@ export default function Home() {
 
     // Clear stale widgets immediately when city changes
     setWeather(null);
+    setWeatherStatus("loading");
     setTimezone(null);
     setCurrencyInfo(null);
     setEmergencyInfo(getEmergencyInfo(cityName));
@@ -120,6 +128,7 @@ export default function Home() {
     }
 
     setWeather(weatherAndTz.weather);
+    setWeatherStatus(weatherAndTz.weather ? "ready" : "unavailable");
     setTimezone(weatherAndTz.timezone);
     setCurrencyInfo(currency);
   }, []);
@@ -148,6 +157,16 @@ export default function Home() {
           window.location.hash
         );
         if (sharedResult !== null) {
+          try {
+            const cleanUrl = buildCleanUrlWithoutTripParam(
+              window.location.pathname,
+              window.location.search,
+              window.location.hash
+            );
+            window.history.replaceState(null, "", cleanUrl);
+          } catch {
+            // Ignore history API restrictions in sandboxed environments
+          }
           if (sharedResult.ok) {
             const imported = sharedResult.trip;
             generationGuardRef.current.cancel();
@@ -266,6 +285,7 @@ export default function Home() {
     setChecklist(INITIAL_CHECKLIST);
     nextChecklistIdRef.current = computeNextChecklistId(INITIAL_CHECKLIST);
     setWeather(null);
+    setWeatherStatus("loading");
     setTimezone(null);
     setCurrencyInfo(null);
     setEmergencyInfo(null);
@@ -280,9 +300,19 @@ export default function Home() {
   };
 
   const addChecklistItem = (text: string) => {
+    const normalized = text.trim().slice(0, DOMAIN_BOUNDS.maxChecklistTextLength);
+    if (!normalized) return;
+    if (checklist.length >= DOMAIN_BOUNDS.maxChecklistItems) {
+      toast.error(`Checklist limit reached (max ${DOMAIN_BOUNDS.maxChecklistItems} items)`);
+      return;
+    }
     const assignedId = nextChecklistIdRef.current;
     nextChecklistIdRef.current += 1;
-    setChecklist((prev) => [...prev, { id: assignedId, text, done: false }]);
+    setChecklist((prev) =>
+      prev.length >= DOMAIN_BOUNDS.maxChecklistItems
+        ? prev
+        : [...prev, { id: assignedId, text: normalized, done: false }]
+    );
   };
 
   const removeChecklistItem = (id: number) => {
@@ -296,8 +326,9 @@ export default function Home() {
 
   // Stop handlers
   const updateStopNote = (stopId: number, note: string) => {
+    const boundedNote = note.slice(0, DOMAIN_BOUNDS.maxNotesLength);
     setData((prev) =>
-      prev.map((stop) => (stop.id === stopId ? { ...stop, notes: note } : stop))
+      prev.map((stop) => (stop.id === stopId ? { ...stop, notes: boundedNote } : stop))
     );
   };
 
@@ -316,10 +347,10 @@ export default function Home() {
   };
 
   // Save trip handlers
-  const handleSaveTrip = (): boolean => {
+  const handleSaveTrip = (): StorageWriteResult => {
     const { write } = saveTripSafe(city, basecamp, tripStyle, data, checklist);
     setSavedTrips(getSavedTrips());
-    return write.ok;
+    return write;
   };
 
   const handleLoadTrip = (trip: SavedTrip) => {
@@ -337,8 +368,11 @@ export default function Home() {
   };
 
   const handleDeleteTrip = (tripId: string) => {
-    deleteTrip(tripId);
+    const deleted = deleteTrip(tripId);
     setSavedTrips(getSavedTrips());
+    if (!deleted) {
+      toast.error("Could not delete saved trip");
+    }
   };
 
   const copyAddress = async (text: string) => {
@@ -417,7 +451,12 @@ export default function Home() {
         {view === "itinerary" && (
           <div className="px-4 pt-4">
             {/* Weather Widget */}
-            <WeatherWidget weather={weather} city={city} timezone={timezone} />
+            <WeatherWidget
+              weather={weather}
+              status={weatherStatus}
+              city={city}
+              timezone={timezone}
+            />
 
             {/* Currency Widget */}
             <CurrencyWidget currencyInfo={currencyInfo} />

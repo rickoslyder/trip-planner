@@ -6,8 +6,9 @@
 import { z } from "zod";
 import { fetchExternalJson } from "@/lib/primitives/http";
 import { sanitizeImageUrl } from "@/lib/primitives/safe-url";
+import { EXTERNAL_FETCH_HOST_GROUPS } from "@/lib/state/security-policy";
 
-const PEXELS_ALLOWED_HOSTS = ["api.pexels.com"] as const;
+const PEXELS_ALLOWED_HOSTS = EXTERNAL_FETCH_HOST_GROUPS.pexels;
 const PEXELS_TIMEOUT_MS = 6000;
 const PEXELS_MAX_BYTES = 128 * 1024;
 const PEXELS_CONCURRENCY = 4;

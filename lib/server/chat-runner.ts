@@ -61,7 +61,7 @@ export function createDefaultChatDeps(apiKey: string | undefined): ChatDeps {
 
   return {
     apiKey,
-    async sendMessage({ systemInstruction, history, message }) {
+    async sendMessage({ systemInstruction, history, message, signal }) {
       if (!ai) {
         throw new Error("Missing API key");
       }
@@ -77,6 +77,7 @@ export function createDefaultChatDeps(apiKey: string | undefined): ChatDeps {
         config: {
           systemInstruction,
           tools: [{ googleSearch: {} }],
+          abortSignal: signal,
         },
       });
 

@@ -6,10 +6,11 @@ import { useToast } from "@/components/Toast";
 import { getUberLink, getSmartMapsLink, getWazeLink } from "@/lib/deeplinks";
 import {
   DEFAULT_FALLBACK_IMAGE_URL,
-  sanitizeCssHexColor,
+  resolveBadgeColor,
   sanitizeImageUrl,
 } from "@/lib/primitives/safe-url";
 import { copyToClipboard } from "@/lib/share";
+import { DOMAIN_BOUNDS } from "@/lib/state/security-policy";
 import type { ItineraryStep, ChecklistItem } from "@/types";
 
 interface Props {
@@ -23,27 +24,14 @@ interface Props {
   onReorderStop?: (stopId: number, direction: "up" | "down") => void;
 }
 
-const NAMED_COLORS: Record<string, string> = {
-  blue: "bg-blue-600",
-  orange: "bg-orange-500",
-  purple: "bg-purple-600",
-  red: "bg-red-600",
-  green: "bg-green-600",
-  yellow: "bg-yellow-500",
-  pink: "bg-pink-500",
-  indigo: "bg-indigo-600",
-  teal: "bg-teal-600",
-  cyan: "bg-cyan-600",
-  emerald: "bg-emerald-600",
-  amber: "bg-amber-500",
-};
-
-function getColorStyle(color: string): { className?: string; style?: React.CSSProperties } {
-  const safeHex = sanitizeCssHexColor(color);
-  if (safeHex) {
-    return { style: { backgroundColor: safeHex } };
+function resolveStopColorStyle(
+  color: string
+): { className?: string; style?: React.CSSProperties } {
+  const resolved = resolveBadgeColor(color);
+  if (resolved.hexColor) {
+    return { style: { backgroundColor: resolved.hexColor } };
   }
-  return { className: NAMED_COLORS[color.toLowerCase()] || "bg-blue-600" };
+  return { className: resolved.className };
 }
 
 export default function ItineraryView({
@@ -70,21 +58,24 @@ export default function ItineraryView({
     }
   };
 
+  const checklistAtLimit = checklist.length >= DOMAIN_BOUNDS.maxChecklistItems;
+
   const handleAddChecklistItem = () => {
-    if (newChecklistItem.trim() && onAddChecklistItem) {
-      onAddChecklistItem(newChecklistItem.trim());
+    const trimmed = newChecklistItem.trim().slice(0, DOMAIN_BOUNDS.maxChecklistTextLength);
+    if (trimmed && !checklistAtLimit && onAddChecklistItem) {
+      onAddChecklistItem(trimmed);
       setNewChecklistItem("");
     }
   };
 
   const startEditingNote = (stop: ItineraryStep) => {
     setEditingNoteId(stop.id);
-    setNoteText(stop.notes || "");
+    setNoteText((stop.notes || "").slice(0, DOMAIN_BOUNDS.maxNotesLength));
   };
 
   const saveNote = (stopId: number) => {
     if (onUpdateNote) {
-      onUpdateNote(stopId, noteText);
+      onUpdateNote(stopId, noteText.slice(0, DOMAIN_BOUNDS.maxNotesLength));
     }
     setEditingNoteId(null);
     setNoteText("");
@@ -141,14 +132,22 @@ export default function ItineraryView({
               <input
                 type="text"
                 value={newChecklistItem}
-                onChange={(e) => setNewChecklistItem(e.target.value)}
+                maxLength={DOMAIN_BOUNDS.maxChecklistTextLength}
+                disabled={checklistAtLimit}
+                onChange={(e) =>
+                  setNewChecklistItem(e.target.value.slice(0, DOMAIN_BOUNDS.maxChecklistTextLength))
+                }
                 onKeyDown={(e) => e.key === "Enter" && handleAddChecklistItem()}
-                placeholder="Add item..."
-                className="flex-1 text-sm px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                placeholder={
+                  checklistAtLimit
+                    ? `Limit of ${DOMAIN_BOUNDS.maxChecklistItems} items reached`
+                    : "Add item..."
+                }
+                className="flex-1 text-sm px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400"
               />
               <button
                 onClick={handleAddChecklistItem}
-                disabled={!newChecklistItem.trim()}
+                disabled={checklistAtLimit || !newChecklistItem.trim()}
                 className="px-3 py-2 bg-blue-700 text-white rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-4 h-4" />
@@ -161,7 +160,7 @@ export default function ItineraryView({
       {/* Timeline */}
       <div className="relative pl-6 space-y-8">
         {data.map((stop, index) => {
-          const colorStyle = getColorStyle(stop.color);
+          const colorStyle = resolveStopColorStyle(stop.color);
           const safeImageSrc = sanitizeImageUrl(stop.imageUrl) ?? DEFAULT_FALLBACK_IMAGE_URL;
           const deepLinkParams = {
             address: stop.address,
@@ -264,25 +263,33 @@ export default function ItineraryView({
                         <div className="space-y-2">
                           <textarea
                             value={noteText}
-                            onChange={(e) => setNoteText(e.target.value)}
+                            maxLength={DOMAIN_BOUNDS.maxNotesLength}
+                            onChange={(e) =>
+                              setNoteText(e.target.value.slice(0, DOMAIN_BOUNDS.maxNotesLength))
+                            }
                             placeholder="Add your notes..."
                             className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 resize-none"
                             rows={3}
                             autoFocus
                           />
-                          <div className="flex gap-2 justify-end">
-                            <button
-                              onClick={() => setEditingNoteId(null)}
-                              className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              onClick={() => saveNote(stop.id)}
-                              className="px-3 py-1.5 text-xs bg-blue-700 text-white rounded-lg hover:bg-blue-800 transition"
-                            >
-                              Save
-                            </button>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] text-slate-400">
+                              {noteText.length}/{DOMAIN_BOUNDS.maxNotesLength}
+                            </span>
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => setEditingNoteId(null)}
+                                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                onClick={() => saveNote(stop.id)}
+                                className="px-3 py-1.5 text-xs bg-blue-700 text-white rounded-lg hover:bg-blue-800 transition"
+                              >
+                                Save
+                              </button>
+                            </div>
                           </div>
                         </div>
                       ) : stop.notes ? (

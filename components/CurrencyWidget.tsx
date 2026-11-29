@@ -19,21 +19,24 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
     currencyCode: string | null;
     result: string;
   }>({ currencyCode: null, result: "" });
-  const [loading, setLoading] = useState(false);
+  const [loadingCurrencyCode, setLoadingCurrencyCode] = useState<string | null>(null);
   const requestGuardRef = useRef(createLatestRequestGuard());
+
+  const loading = currencyInfo !== null && loadingCurrencyCode === currencyInfo.code;
 
   const conversions = useMemo(() => {
     if (!currencyInfo) return [];
     return QUICK_AMOUNTS.map((amount) => amount * currencyInfo.rate);
   }, [currencyInfo]);
 
-  // Cancel any in-flight conversion when currency switches or component unmounts
+  // Cancel any in-flight conversion and reset loading spinner when currency switches or unmounts
   useEffect(() => {
     const guard = requestGuardRef.current;
     return () => {
       guard.cancel();
+      setLoadingCurrencyCode(null);
     };
-  }, [currencyInfo?.code]);
+  }, [currencyInfo?.code, userCurrency]);
 
   const handleCustomConvert = async () => {
     if (!customAmount || !currencyInfo) return;
@@ -43,7 +46,7 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
 
     const token = requestGuardRef.current.begin();
     const targetCode = currencyInfo.code;
-    setLoading(true);
+    setLoadingCurrencyCode(targetCode);
     try {
       const result = await convertCurrency(amount, userCurrency, targetCode, token.signal);
       if (!token.isCurrent()) {
@@ -57,7 +60,7 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
       // Errors are swallowed gracefully on stale/network failure
     } finally {
       if (token.isCurrent()) {
-        setLoading(false);
+        setLoadingCurrencyCode(null);
       }
     }
   };
@@ -66,7 +69,9 @@ export default function CurrencyWidget({ currencyInfo, userCurrency = "USD" }: P
     return null;
   }
 
-  const userCurrencySymbol = CURRENCIES[userCurrency]?.symbol || "$";
+  const userCurrencySymbol = Object.hasOwn(CURRENCIES, userCurrency)
+    ? CURRENCIES[userCurrency].symbol
+    : "$";
   const customResult =
     conversionState.currencyCode === currencyInfo.code ? conversionState.result : "";
 

@@ -24,6 +24,40 @@ def runPipelineTrace : PipelineState → List PipelineEvent → Option PipelineS
     | some next => runPipelineTrace next es
     | none => none
 
+-- ============================================================
+-- Inductive Enum Completeness Lemmas (every constructor covered)
+-- ============================================================
+
+theorem allPipelineStates_complete : ∀ x : PipelineState, x ∈ allPipelineStates := by
+  intro x; cases x <;> simp [allPipelineStates]
+
+theorem allPipelineEvents_complete : ∀ x : PipelineEvent, x ∈ allPipelineEvents := by
+  intro x; cases x <;> simp [allPipelineEvents]
+
+theorem allPipelineErrorCodes_complete : ∀ x : PipelineErrorCode, x ∈ allPipelineErrorCodes := by
+  intro x; cases x <;> simp [allPipelineErrorCodes]
+
+theorem allClientViewStates_complete : ∀ x : ClientViewState, x ∈ allClientViewStates := by
+  intro x; cases x <;> simp [allClientViewStates]
+
+theorem allClientSessionEvents_complete : ∀ x : ClientSessionEvent, x ∈ allClientSessionEvents := by
+  intro x; cases x <;> simp [allClientSessionEvents]
+
+theorem allChatTurnStates_complete : ∀ x : ChatTurnState, x ∈ allChatTurnStates := by
+  intro x; cases x <;> simp [allChatTurnStates]
+
+theorem allChatTurnEvents_complete : ∀ x : ChatTurnEvent, x ∈ allChatTurnEvents := by
+  intro x; cases x <;> simp [allChatTurnEvents]
+
+theorem allUrlSchemes_complete : ∀ x : UrlScheme, x ∈ allUrlSchemes := by
+  intro x; cases x <;> simp [allUrlSchemes]
+
+theorem allShareCodecTags_complete : ∀ x : ShareCodecTag, x ∈ allShareCodecTags := by
+  intro x; cases x <;> simp [allShareCodecTags]
+
+theorem allTripStyles_complete : ∀ x : TripStyle, x ∈ allTripStyles := by
+  intro x; cases x <;> simp [allTripStyles]
+
 /-- 1. Pipeline transition table is deterministic: no duplicate `(from, event)` keys. -/
 theorem pipeline_transitions_deterministic :
     hasNoDuplicateKeys (pipelineTransitions.map (fun t => (t.1, t.2.1))) = true := by

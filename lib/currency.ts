@@ -5,9 +5,10 @@
 
 import { z } from "zod";
 import { fetchExternalJson } from "@/lib/primitives/http";
+import { EXTERNAL_FETCH_HOST_GROUPS } from "@/lib/state/security-policy";
 import type { CurrencyInfo } from "@/types";
 
-const EXCHANGE_RATE_ALLOWED_HOSTS = ["api.exchangerate-api.com"] as const;
+const EXCHANGE_RATE_ALLOWED_HOSTS = EXTERNAL_FETCH_HOST_GROUPS.exchangeRate;
 const EXCHANGE_RATE_TIMEOUT_MS = 8000;
 const EXCHANGE_RATE_MAX_BYTES = 128 * 1024;
 
@@ -150,17 +151,22 @@ async function fetchRates(signal?: AbortSignal): Promise<Record<string, number>>
   return cachedRates;
 }
 
+function ownRecordGet<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 /**
  * Get currency code for a city.
  */
 export function getCurrencyForCity(city: string): string {
   const normalizedCity = city.toLowerCase().trim();
-  if (CITY_CURRENCIES[normalizedCity]) {
-    return CITY_CURRENCIES[normalizedCity];
+  const exact = ownRecordGet(CITY_CURRENCIES, normalizedCity);
+  if (exact) {
+    return exact;
   }
   // Support "Tokyo, Japan" formatted inputs from autocomplete
   const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
-  return CITY_CURRENCIES[primarySegment] || "USD";
+  return ownRecordGet(CITY_CURRENCIES, primarySegment) ?? "USD";
 }
 
 /**
@@ -171,12 +177,12 @@ export async function getCurrencyInfo(
   signal?: AbortSignal
 ): Promise<CurrencyInfo | null> {
   const code = getCurrencyForCity(city);
-  const currencyData = CURRENCIES[code];
+  const currencyData = ownRecordGet(CURRENCIES, code);
 
   if (!currencyData) return null;
 
   const rates = await fetchRates(signal);
-  const rawRate = rates[code];
+  const rawRate = ownRecordGet(rates, code);
   const rate = typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
 
   return {
@@ -200,8 +206,8 @@ export async function convertCurrency(
     return 0;
   }
   const rates = await fetchRates(signal);
-  const rawFrom = rates[fromCurrency];
-  const rawTo = rates[toCurrency];
+  const rawFrom = ownRecordGet(rates, fromCurrency);
+  const rawTo = ownRecordGet(rates, toCurrency);
   const fromRate = typeof rawFrom === "number" && Number.isFinite(rawFrom) && rawFrom > 0 ? rawFrom : 1;
   const toRate = typeof rawTo === "number" && Number.isFinite(rawTo) && rawTo > 0 ? rawTo : 1;
 
@@ -214,7 +220,7 @@ export async function convertCurrency(
  */
 export function formatCurrency(amount: number, currencyCode: string): string {
   const safeAmount = Number.isFinite(amount) ? amount : 0;
-  const currency = CURRENCIES[currencyCode];
+  const currency = ownRecordGet(CURRENCIES, currencyCode);
   const zeroDecimals = currencyCode === "JPY" || currencyCode === "KRW";
   const formatted = new Intl.NumberFormat("en-US", {
     minimumFractionDigits: zeroDecimals ? 0 : 2,

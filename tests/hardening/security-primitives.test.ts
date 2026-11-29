@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  clearCurrencyCache,
+  convertCurrency,
+  formatCurrency,
+  getCurrencyForCity,
+  getCurrencyInfo,
+} from "@/lib/currency";
+import {
   getAppleMapsLink,
   getGoogleMapsLink,
   getGoogleMapsSearchLink,
@@ -8,6 +15,7 @@ import {
   getUberLink,
   getWazeLink,
 } from "@/lib/deeplinks";
+import { getCountryFromCity, getEmergencyInfo } from "@/lib/emergency";
 import { fetchExternalJson, fetchInternalJson } from "@/lib/primitives/http";
 import {
   escapeHtml,
@@ -17,15 +25,23 @@ import {
   parseTimeOfDay,
   safeJsonParse,
   sanitizeDownloadFilename,
+  utf8ByteLength,
 } from "@/lib/primitives/safe-json";
 import {
   isValidCoordinate,
+  resolveBadgeColor,
   sanitizeCssHexColor,
   sanitizeExternalUrl,
   sanitizeImageUrl,
   sanitizeTelHref,
 } from "@/lib/primitives/safe-url";
-import { generateICSFile, generatePDFHTML } from "@/lib/share";
+import {
+  buildCleanUrlWithoutTripParam,
+  exportToPDF,
+  foldIcsLine,
+  generateICSFile,
+  generatePDFHTML,
+} from "@/lib/share";
 import { withMockFetch } from "@/tests/helpers/mocks";
 import type { ItineraryStep } from "@/types";
 
@@ -209,5 +225,330 @@ describe("Layer-0 security & sanitization primitives", () => {
     assert.equal(lines.some((line) => line.startsWith("X-EVIL:")), false);
     assert.equal(lines.some((line) => line.startsWith("UID:")), true);
     assert.equal(escapeIcsText("a;b,c\\d\r\ne"), "a\\;b\\,c\\\\d\\ne");
+  });
+
+  it("rejects HTTP 3xx redirects, non-canonical hosts, non-default HTTPS ports, and cancels oversized bodies", async () => {
+    // 1. Canonical ALLOWED_EXTERNAL_FETCH_HOSTS cannot be bypassed by caller options
+    let fetchInvoked = false;
+    await withMockFetch(
+      async () => {
+        fetchInvoked = true;
+        return new Response("{}", { status: 200 });
+      },
+      async () => {
+        const res = await fetchExternalJson("https://evil.example/data", {
+          allowedHosts: ["evil.example"],
+        });
+        assert.equal(res.ok, false);
+        if (!res.ok) assert.equal(res.kind, "disallowed_host");
+        assert.equal(fetchInvoked, false);
+
+        // Empty allowedHosts must fail closed, never open
+        const emptyAllowed = await fetchExternalJson("https://api.pexels.com/v1/search?query=tokyo", {
+          allowedHosts: [],
+        });
+        assert.equal(emptyAllowed.ok, false);
+        if (!emptyAllowed.ok) assert.equal(emptyAllowed.kind, "disallowed_host");
+        assert.equal(fetchInvoked, false);
+      }
+    );
+
+    // 2. Non-default HTTPS ports rejected; default :443 allowed
+    assert.equal(sanitizeImageUrl("https://images.pexels.com:8443/photos/1.jpg"), undefined);
+    assert.equal(
+      sanitizeImageUrl("https://images.pexels.com:443/photos/1.jpg"),
+      "https://images.pexels.com/photos/1.jpg"
+    );
+    assert.equal(
+      sanitizeExternalUrl("https://api.pexels.com:9999/v1/search", {
+        allowedHosts: ["api.pexels.com"],
+        allowHttp: false,
+        context: "external_fetch",
+      }),
+      null
+    );
+    await withMockFetch(
+      async () => {
+        fetchInvoked = true;
+        return new Response("{}", { status: 200 });
+      },
+      async () => {
+        const portBlocked = await fetchExternalJson("https://api.pexels.com:8443/v1/search", {
+          allowedHosts: ["api.pexels.com"],
+        });
+        assert.equal(portBlocked.ok, false);
+        if (!portBlocked.ok) assert.equal(portBlocked.kind, "invalid_url");
+        assert.equal(fetchInvoked, false);
+      }
+    );
+
+    // 3. Redirects set to manual and 3xx responses rejected + body cancelled
+    let capturedRedirect: RequestRedirect | undefined;
+    let redirectBodyCancelled = false;
+    await withMockFetch(
+      async (_input, init) => {
+        capturedRedirect = init?.redirect;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("redirect body"));
+          },
+          cancel() {
+            redirectBodyCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 302,
+          headers: { Location: "http://127.0.0.1/latest/meta-data/" },
+        });
+      },
+      async () => {
+        const res = await fetchExternalJson("https://api.pexels.com/v1/search?query=tokyo", {
+          allowedHosts: ["api.pexels.com"],
+        });
+        assert.equal(capturedRedirect, "manual");
+        assert.equal(res.ok, false);
+        if (!res.ok) assert.equal(res.kind, "redirect_blocked");
+        assert.equal(redirectBodyCancelled, true);
+      }
+    );
+
+    // 4. Oversized Content-Length cancels response.body immediately
+    let oversizedCancelled = false;
+    await withMockFetch(
+      async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(1024));
+          },
+          cancel() {
+            oversizedCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Length": "999999" },
+        });
+      },
+      async () => {
+        const res = await fetchExternalJson("https://api.pexels.com/v1/search?query=big", {
+          allowedHosts: ["api.pexels.com"],
+          maxBytes: 512,
+        });
+        assert.equal(res.ok, false);
+        if (!res.ok) assert.equal(res.kind, "response_too_large");
+        assert.equal(oversizedCancelled, true);
+      }
+    );
+  });
+
+  it("exports printable PDF via transient noopener anchor without false popup errors and shows print banner", () => {
+    // SSR guard
+    assert.equal(exportToPDF("Paris", "Marais", []), false);
+
+    const sample: ItineraryStep[] = [
+      {
+        id: 1,
+        time: "9:00 AM",
+        title: "Louvre",
+        description: "Museum",
+        image_keyword: "paris louvre",
+        address: "Rue de Rivoli",
+        stops: [],
+        color: "blue",
+      },
+    ];
+
+    const html = generatePDFHTML("Paris", "Marais", sample);
+    assert.match(html, /class="print-banner"/);
+    assert.match(html, /Ctrl\+P/);
+    assert.match(html, /\.print-banner\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(html, /Content-Security-Policy/);
+
+    const createdAnchors: Array<{
+      href: string;
+      target: string;
+      rel: string;
+      style: { display: string };
+      clicked: boolean;
+      appended: boolean;
+      removed: boolean;
+      click: () => void;
+    }> = [];
+
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const prevCreateObjectURL = URL.createObjectURL;
+    const prevRevokeObjectURL = URL.revokeObjectURL;
+
+    URL.createObjectURL = () => "blob:https://trip-planner.example/pdf-test";
+    URL.revokeObjectURL = () => undefined;
+
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: {
+        createElement: (tag: string) => {
+          assert.equal(tag, "a");
+          const anchor = {
+            href: "",
+            target: "",
+            rel: "",
+            style: { display: "" },
+            clicked: false,
+            appended: false,
+            removed: false,
+            click() {
+              anchor.clicked = true;
+            },
+          };
+          createdAnchors.push(anchor);
+          return anchor;
+        },
+        body: {
+          appendChild: (node: { appended: boolean }) => {
+            node.appended = true;
+            return node;
+          },
+          removeChild: (node: { removed: boolean }) => {
+            node.removed = true;
+            return node;
+          },
+        },
+      },
+    });
+
+    try {
+      const ok = exportToPDF("Paris", "Marais", sample);
+      assert.equal(ok, true);
+      assert.equal(createdAnchors.length, 1);
+      assert.equal(createdAnchors[0].href, "blob:https://trip-planner.example/pdf-test");
+      assert.equal(createdAnchors[0].target, "_blank");
+      assert.equal(createdAnchors[0].rel, "noopener noreferrer");
+      assert.equal(createdAnchors[0].appended, true);
+      assert.equal(createdAnchors[0].clicked, true);
+      assert.equal(createdAnchors[0].removed, true);
+    } finally {
+      URL.createObjectURL = prevCreateObjectURL;
+      URL.revokeObjectURL = prevRevokeObjectURL;
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete (globalThis as { document?: unknown }).document;
+      }
+    }
+  });
+
+  it("guards Object.prototype keys across emergency, currency, and badge color lookups", async () => {
+    const hostileKeys = ["constructor", "__proto__", "toString", "valueOf", "hasOwnProperty"];
+
+    for (const key of hostileKeys) {
+      const em = getEmergencyInfo(key);
+      assert.ok(em);
+      assert.equal(em.country, "Unknown");
+      assert.equal(em.emergencyNumber, "112");
+
+      assert.equal(getCountryFromCity(key), "Unknown");
+      assert.equal(getCurrencyForCity(key), "USD");
+      assert.equal(formatCurrency(25, key), "25.00");
+
+      const badge = resolveBadgeColor(key);
+      assert.equal(badge.className, "bg-blue-600");
+      assert.equal(badge.hexColor, undefined);
+    }
+
+    clearCurrencyCache();
+    await withMockFetch(
+      async () => new Response(JSON.stringify({ rates: { USD: 1, EUR: 0.9 } }), { status: 200 }),
+      async () => {
+        const info = await getCurrencyInfo("constructor");
+        assert.ok(info);
+        assert.equal(info.code, "USD");
+        assert.equal(info.rate, 1);
+
+        const converted = await convertCurrency(10, "constructor", "__proto__");
+        assert.equal(converted, 10);
+      }
+    );
+  });
+
+  it("extracts valid JSON arrays even when preamble prose contains bracketed text or footnotes", () => {
+    assert.equal(
+      extractBalancedJsonArray('Here is your [Paris] itinerary:\n[{"id":1,"title":"Louvre"}]'),
+      '[{"id":1,"title":"Louvre"}]'
+    );
+    assert.equal(
+      extractBalancedJsonArray('[Note: approximate times]\n[{"id":1,"title":"Tower"}]'),
+      '[{"id":1,"title":"Tower"}]'
+    );
+    assert.equal(
+      extractBalancedJsonArray('[1] Based on Google Maps:\n[{"id":1,"title":"Cafe"}]'),
+      '[{"id":1,"title":"Cafe"}]'
+    );
+    assert.equal(
+      extractBalancedJsonArray('Unclosed [ bracket in note\n[{"id":1,"title":"Park"}]'),
+      '[{"id":1,"title":"Park"}]'
+    );
+    assert.equal(extractBalancedJsonArray("Only [non-json prose] here"), null);
+  });
+
+  it("emits RFC 5545 compliant ICS with unique trip UIDs, <=75-octet UTF-8 folding, and trailing CRLF", () => {
+    const longStep: ItineraryStep = {
+      id: 1,
+      time: "Day 1 - 9:00 AM",
+      title: "Senso-ji Temple 浅草寺 — Historic Morning Exploration Tour Around Asakusa District",
+      description:
+        "Visit Tokyo's oldest Buddhist temple ✈️ 東京観光スポット with traditional shops along Nakamise Street. ".repeat(
+          3
+        ),
+      image_keyword: "tokyo temple",
+      address: "2-3-1 Asakusa, Taito City, Tokyo 111-0032, Japan — Main Kaminarimon Entrance Gate",
+      stops: [],
+      color: "blue",
+    };
+
+    const icsParis = generateICSFile("Paris", [longStep], new Date("2026-06-15T00:00:00Z"));
+    const icsTokyo = generateICSFile("Tokyo", [longStep], new Date("2026-06-15T00:00:00Z"));
+    const icsTokyoOtherDay = generateICSFile("Tokyo", [longStep], new Date("2026-06-20T00:00:00Z"));
+
+    assert.equal(icsParis.endsWith("\r\n"), true);
+    assert.equal(icsTokyo.endsWith("\r\n"), true);
+
+    const extractUid = (ics: string) =>
+      ics
+        .replace(/\r\n /g, "")
+        .split("\r\n")
+        .find((l) => l.startsWith("UID:"));
+
+    const uidParis = extractUid(icsParis);
+    const uidTokyo = extractUid(icsTokyo);
+    const uidTokyoOtherDay = extractUid(icsTokyoOtherDay);
+    assert.ok(uidParis && uidTokyo && uidTokyoOtherDay);
+    assert.notEqual(uidParis, uidTokyo);
+    assert.notEqual(uidTokyo, uidTokyoOtherDay);
+
+    for (const line of icsTokyo.split("\r\n")) {
+      assert.ok(
+        utf8ByteLength(line) <= 75,
+        `ICS line exceeded 75 UTF-8 octets (${utf8ByteLength(line)}): ${line}`
+      );
+    }
+
+    const folded = foldIcsLine(`DESCRIPTION:${"東京✈️".repeat(30)}`);
+    for (const seg of folded.split("\r\n")) {
+      assert.ok(utf8ByteLength(seg) <= 75);
+    }
+    assert.equal(folded.replace(/\r\n /g, ""), `DESCRIPTION:${"東京✈️".repeat(30)}`);
+  });
+
+  it("clears stale trip URL params cleanly and tightens parseTimeOfDay against leading non-time digits", () => {
+    assert.equal(buildCleanUrlWithoutTripParam("/", "", "#trip=v1.abc"), "/");
+    assert.equal(buildCleanUrlWithoutTripParam("/plan", "?trip=v1.abc&lang=en", "#trip=v1.def"), "/plan?lang=en");
+    assert.equal(buildCleanUrlWithoutTripParam("/plan", "?lang=en", "#section"), "/plan?lang=en#section");
+
+    assert.deepEqual(parseTimeOfDay("Day 1 - 9:00 AM"), { hours: 9, minutes: 0 });
+    assert.deepEqual(parseTimeOfDay("Day 2 - 2:30 PM"), { hours: 14, minutes: 30 });
+    assert.deepEqual(parseTimeOfDay("Day 3 - 8 PM"), { hours: 20, minutes: 0 });
+    assert.deepEqual(parseTimeOfDay("Stop 2 at 14:15"), { hours: 14, minutes: 15 });
+    assert.deepEqual(parseTimeOfDay("Day 1"), { hours: 9, minutes: 0 });
+    assert.deepEqual(parseTimeOfDay("14"), { hours: 14, minutes: 0 });
   });
 });

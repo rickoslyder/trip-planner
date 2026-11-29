@@ -5,8 +5,9 @@
 import { z } from "zod";
 import { fetchExternalJson } from "@/lib/primitives/http";
 import { isValidCoordinate } from "@/lib/primitives/safe-url";
+import { EXTERNAL_FETCH_HOST_GROUPS } from "@/lib/state/security-policy";
 
-const PHOTON_ALLOWED_HOSTS = ["photon.komoot.io"] as const;
+const PHOTON_ALLOWED_HOSTS = EXTERNAL_FETCH_HOST_GROUPS.photon;
 const PHOTON_TIMEOUT_MS = 6000;
 const PHOTON_MAX_BYTES = 128 * 1024;
 

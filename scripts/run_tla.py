@@ -67,7 +67,29 @@ def extract_distinct_states(output: str) -> str:
     return match.group(1) if match else "?"
 
 
-def run_tlc(jar_path: Path, spec_path: Path, cfg_path: Path) -> tuple[int, str, float]:
+def parse_action_coverage(output: str) -> list[tuple[str, int, int]]:
+    """Parse TLC `-coverage 1` action headers `<Action ...>: <distinct>:<total>`."""
+    in_cov = False
+    actions: list[tuple[str, int, int]] = []
+    action_re = re.compile(
+        r"^<([A-Za-z0-9_]+)\s+line\s+\d+,\s+col\s+\d+\s+to\s+line\s+\d+,\s+col\s+\d+\s+of\s+module\s+[A-Za-z0-9_]+>:\s*(\d+):(\d+)\s*$"
+    )
+    for line in output.splitlines():
+        if line.startswith("The coverage statistics"):
+            in_cov = True
+            continue
+        if in_cov and line.startswith("End of statistics."):
+            break
+        if in_cov:
+            match = action_re.match(line.strip())
+            if match:
+                actions.append((match.group(1), int(match.group(2)), int(match.group(3))))
+    return actions
+
+
+def run_tlc(
+    jar_path: Path, spec_path: Path, cfg_path: Path, check_coverage: bool = False
+) -> tuple[int, str, float]:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="tlc-meta-") as metadir:
         cmd = [
@@ -81,10 +103,14 @@ def run_tlc(jar_path: Path, spec_path: Path, cfg_path: Path) -> tuple[int, str, 
             "auto",
             "-metadir",
             metadir,
+        ]
+        if check_coverage:
+            cmd.extend(["-coverage", "1"])
+        cmd.extend([
             "-config",
             cfg_path.name,
             spec_path.name,
-        ]
+        ])
         proc = subprocess.run(
             cmd,
             cwd=str(TLA_DIR),
@@ -119,13 +145,38 @@ def main() -> int:
     for cfg_path in fixed_cfgs:
         module_name = cfg_path.name.split("_Fixed.cfg")[0]
         spec_path = TLA_DIR / f"{module_name}.tla"
-        rc, output, elapsed = run_tlc(jar_path, spec_path, cfg_path)
+        rc, output, elapsed = run_tlc(jar_path, spec_path, cfg_path, check_coverage=True)
         distinct = extract_distinct_states(output)
+        coverage = parse_action_coverage(output)
+        dead_actions = [
+            f"{name} ({d}:{t})" for (name, d, t) in coverage if t == 0
+        ]
+        spec_text = spec_path.read_text(encoding="utf-8")
+        has_stuttering_noop = bool(re.search(r"\bUNCHANGED\s+vars\b", spec_text))
         if rc != 0 or "No error has been found." not in output:
             failures.append(f"[FAIL] {cfg_path.name}: expected exit 0, got {rc}\n{output[-1200:]}")
             print(f"  FAIL  {cfg_path.name:<54} rc={rc} distinct={distinct} ({elapsed:.2f}s)")
+        elif len(coverage) < 2:
+            failures.append(f"[FAIL] {cfg_path.name}: failed to parse TLC -coverage 1 action statistics")
+            print(f"  FAIL  {cfg_path.name:<54} coverage-parse-error ({elapsed:.2f}s)")
+        elif dead_actions:
+            failures.append(
+                f"[FAIL] {cfg_path.name}: dead actions detected under -coverage 1: {', '.join(dead_actions)}"
+            )
+            print(
+                f"  FAIL  {cfg_path.name:<54} rc=0 distinct={distinct} dead={len(dead_actions)} ({elapsed:.2f}s)"
+            )
+        elif has_stuttering_noop:
+            failures.append(
+                f"[FAIL] {cfg_path.name}: stuttering `UNCHANGED vars` action detected in {spec_path.name}"
+            )
+            print(
+                f"  FAIL  {cfg_path.name:<54} stuttering-noop ({elapsed:.2f}s)"
+            )
         else:
-            print(f"  PASS  {cfg_path.name:<54} rc=0 distinct={distinct} ({elapsed:.2f}s)")
+            print(
+                f"  PASS  {cfg_path.name:<54} rc=0 distinct={distinct} actions={len(coverage)} dead=0 ({elapsed:.2f}s)"
+            )
 
     for cfg_path in buggy_cfgs:
         module_name = cfg_path.name.split("_Buggy")[0]
@@ -135,14 +186,14 @@ def main() -> int:
             failures.append(f"[FAIL] {cfg_path.name}: buggy config must not target TypeOK")
             continue
 
-        rc, output, elapsed = run_tlc(jar_path, spec_path, cfg_path)
+        rc, output, elapsed = run_tlc(jar_path, spec_path, cfg_path, check_coverage=False)
         distinct = extract_distinct_states(output)
         expected_marker = f"Invariant {expected_inv} is violated."
         typeok_violated = "Invariant TypeOK is violated." in output
 
-        if rc not in (12, 13) or expected_marker not in output or typeok_violated:
+        if rc != 12 or expected_marker not in output or typeok_violated:
             failures.append(
-                f"[FAIL] {cfg_path.name}: expected rc in (12,13) + '{expected_marker}' (not TypeOK), "
+                f"[FAIL] {cfg_path.name}: expected rc=12 + '{expected_marker}' (not TypeOK), "
                 f"got rc={rc}\n{output[-1200:]}"
             )
             print(f"  FAIL  {cfg_path.name:<54} rc={rc} distinct={distinct} ({elapsed:.2f}s)")

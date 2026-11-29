@@ -199,6 +199,32 @@ export function extractSharedTripFromLocation(
 }
 
 /**
+ * Remove any `trip` parameter from URL search/hash while preserving pathname
+ * and unrelated query/fragment values so reloads do not re-import stale links.
+ */
+export function buildCleanUrlWithoutTripParam(
+  pathname: string,
+  search: string,
+  hash: string
+): string {
+  const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  searchParams.delete("trip");
+  const nextSearch = searchParams.toString();
+
+  const hashClean = hash.startsWith("#") ? hash.slice(1) : hash;
+  const hashParams = new URLSearchParams(hashClean);
+  let nextHash = "";
+  if (hashParams.has("trip")) {
+    hashParams.delete("trip");
+    nextHash = hashParams.toString();
+  } else if (hashClean) {
+    nextHash = hashClean;
+  }
+
+  return `${pathname || "/"}${nextSearch ? `?${nextSearch}` : ""}${nextHash ? `#${nextHash}` : ""}`;
+}
+
+/**
  * Generate shareable plain-text version of itinerary.
  */
 export function generateShareText(
@@ -360,14 +386,20 @@ export function generatePDFHTML(
     .checklist-item { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
     .checkbox { width: 16px; height: 16px; border: 2px solid #cbd5e1; border-radius: 4px; }
     .checkbox.checked { background: #3b82f6; border-color: #3b82f6; }
+    .print-banner { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; padding: 12px 16px; border-radius: 8px; margin-bottom: 24px; font-size: 13px; line-height: 1.5; }
+    .print-banner kbd { background: #ffffff; border: 1px solid #93c5fd; border-radius: 4px; padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600; }
     .footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #94a3b8; text-align: center; }
     @media print {
       body { padding: 20px; }
+      .print-banner { display: none; }
       .stop { page-break-inside: avoid; }
     }
   </style>
 </head>
 <body>
+  <div class="print-banner" role="note">
+    <strong>Printable Itinerary:</strong> Press <kbd>Ctrl+P</kbd> (or <kbd>&#8984;+P</kbd> on Mac) and select <strong>Save as PDF</strong> to print or save.
+  </div>
   <h1>\u2708\uFE0F ${safeCity} Trip</h1>
   <p class="subtitle">AI-Generated Itinerary</p>
 
@@ -386,7 +418,10 @@ export function generatePDFHTML(
 }
 
 /**
- * Export itinerary as printable HTML/PDF in an isolated tab (no `document.write`, `noopener,noreferrer`).
+ * Export itinerary as printable HTML/PDF in an isolated CSP-hardened Blob tab.
+ * Uses a transient `<a target="_blank" rel="noopener noreferrer">` click instead of
+ * checking `window.open(..., "noopener,noreferrer") !== null` (which per the HTML spec
+ * always returns `null` even when the tab opens cleanly).
  */
 export function exportToPDF(
   city: string,
@@ -394,18 +429,45 @@ export function exportToPDF(
   itinerary: ItineraryStep[],
   checklist?: ChecklistItem[]
 ): boolean {
-  if (typeof window === "undefined") return false;
+  if (
+    typeof document === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return false;
+  }
 
   const html = generatePDFHTML(city, basecamp, itinerary, checklist);
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
   const blobUrl = URL.createObjectURL(blob);
 
-  const opened = window.open(blobUrl, "_blank", "noopener,noreferrer");
-  setTimeout(() => {
-    URL.revokeObjectURL(blobUrl);
-  }, 60_000);
+  try {
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
 
-  return opened !== null;
+    const revokeTimer = setTimeout(() => {
+      URL.revokeObjectURL(blobUrl);
+    }, 60_000);
+    if (
+      typeof revokeTimer === "object" &&
+      revokeTimer !== null &&
+      "unref" in revokeTimer &&
+      typeof revokeTimer.unref === "function"
+    ) {
+      revokeTimer.unref();
+    }
+
+    return true;
+  } catch {
+    URL.revokeObjectURL(blobUrl);
+    return false;
+  }
 }
 
 function buildStopWindow(stop: ItineraryStep, tripDate: Date): { startDate: Date; endDate: Date } {
@@ -449,8 +511,68 @@ export function getGoogleCalendarLink(
   );
 }
 
+const ICS_ENCODER = new TextEncoder();
+
 /**
- * Generate RFC 5545 compliant ICS file content for calendar import.
+ * Fold an RFC 5545 content line at <= 75 UTF-8 octets using `\r\n ` continuations,
+ * never splitting multi-byte Unicode code points mid-sequence.
+ */
+export function foldIcsLine(line: string, maxOctets = 75): string {
+  if (ICS_ENCODER.encode(line).byteLength <= maxOctets) {
+    return line;
+  }
+
+  const segments: string[] = [];
+  let current = "";
+  let currentOctets = 0;
+  let limit = maxOctets;
+
+  for (const char of line) {
+    const charOctets = ICS_ENCODER.encode(char).byteLength;
+    if (current.length > 0 && currentOctets + charOctets > limit) {
+      segments.push(current);
+      current = char;
+      currentOctets = charOctets;
+      // Continuation lines include a leading single space (1 octet)
+      limit = Math.max(1, maxOctets - 1);
+    } else {
+      current += char;
+      currentOctets += charOctets;
+    }
+  }
+
+  if (current.length > 0) {
+    segments.push(current);
+  }
+
+  return segments.join("\r\n ");
+}
+
+function computeTripUidHash(
+  city: string,
+  dateKey: string,
+  itinerary: readonly ItineraryStep[]
+): string {
+  const material = [
+    city.trim().toLowerCase(),
+    dateKey,
+    ...itinerary.map((stop) => `${stop.id}:${stop.time}:${stop.title}:${stop.address}`),
+  ].join("|");
+
+  // Deterministic 32-bit FNV-1a hash so re-exporting the same trip keeps stable UIDs
+  // while distinct trips/dates produce non-colliding UIDs.
+  let hash = 0x811c9dc5;
+  const bytes = ICS_ENCODER.encode(material);
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * Generate RFC 5545 compliant ICS file content for calendar import
+ * (unique trip-scoped UIDs, <=75-octet UTF-8 folding, and trailing CRLF).
  */
 export function generateICSFile(
   city: string,
@@ -459,6 +581,10 @@ export function generateICSFile(
 ): string {
   const formatICSDate = (d: Date) =>
     d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const safeBaseDate = Number.isNaN(tripDate.getTime()) ? new Date() : tripDate;
+  const dateKey = safeBaseDate.toISOString().slice(0, 10).replace(/-/g, "");
+  const citySlug = sanitizeDownloadFilename(city, "trip").slice(0, 24);
+  const tripHash = computeTripUidHash(city, dateKey, itinerary);
   const stamp = formatICSDate(new Date());
 
   const lines: string[] = [
@@ -471,10 +597,10 @@ export function generateICSFile(
   ];
 
   itinerary.forEach((stop, index) => {
-    const { startDate, endDate } = buildStopWindow(stop, tripDate);
+    const { startDate, endDate } = buildStopWindow(stop, safeBaseDate);
     lines.push(
       "BEGIN:VEVENT",
-      `UID:trip-stop-${stop.id}-${index + 1}@trip-planner.local`,
+      `UID:trip-${citySlug}-${dateKey}-${tripHash}-stop-${stop.id}-${index + 1}@trip-planner.local`,
       `DTSTAMP:${stamp}`,
       `DTSTART:${formatICSDate(startDate)}`,
       `DTEND:${formatICSDate(endDate)}`,
@@ -486,7 +612,7 @@ export function generateICSFile(
   });
 
   lines.push("END:VCALENDAR");
-  return lines.join("\r\n");
+  return `${lines.map((line) => foldIcsLine(line)).join("\r\n")}\r\n`;
 }
 
 /**

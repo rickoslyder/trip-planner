@@ -69,18 +69,21 @@ export function safeJsonParse(raw: string, maxBytes = 256 * 1024): SafeJsonParse
   }
 }
 
-/**
- * Extract a balanced top-level JSON array from text that may include prose or fences.
- */
-export function extractBalancedJsonArray(text: string): string | null {
-  const startIndex = text.indexOf("[");
-  if (startIndex === -1) return null;
-
+function findBalancedArrayEnd(
+  text: string,
+  startIndex: number,
+  stepBudget: { remaining: number }
+): number {
   let depth = 0;
   let inString = false;
   let escapeNext = false;
 
   for (let i = startIndex; i < text.length; i++) {
+    stepBudget.remaining -= 1;
+    if (stepBudget.remaining <= 0) {
+      return -1;
+    }
+
     const char = text[i];
 
     if (escapeNext) {
@@ -107,12 +110,71 @@ export function extractBalancedJsonArray(text: string): string | null {
     } else if (char === "]") {
       depth--;
       if (depth === 0) {
-        return text.substring(startIndex, i + 1);
+        return i;
       }
     }
   }
 
-  return null;
+  return -1;
+}
+
+function scanBalancedJsonArray(text: string, maxBytes: number): string | null {
+  let firstValidJsonArray: string | null = null;
+  let searchFrom = 0;
+  let attempts = 0;
+  const maxAttempts = 64;
+  const stepBudget = { remaining: Math.max(text.length * 4, 262_144) };
+
+  while (searchFrom < text.length && attempts < maxAttempts && stepBudget.remaining > 0) {
+    const startIndex = text.indexOf("[", searchFrom);
+    if (startIndex === -1) break;
+    attempts += 1;
+
+    const endIndex = findBalancedArrayEnd(text, startIndex, stepBudget);
+    if (endIndex === -1) {
+      searchFrom = startIndex + 1;
+      continue;
+    }
+
+    const candidate = text.substring(startIndex, endIndex + 1);
+    const parsed = safeJsonParse(candidate, maxBytes);
+    if (parsed.ok && Array.isArray(parsed.value)) {
+      const hasObjectElement = parsed.value.some(
+        (item) => typeof item === "object" && item !== null && !Array.isArray(item)
+      );
+      if (hasObjectElement) {
+        return candidate;
+      }
+      if (firstValidJsonArray === null) {
+        firstValidJsonArray = candidate;
+      }
+      searchFrom = endIndex + 1;
+      continue;
+    }
+
+    searchFrom = startIndex + 1;
+  }
+
+  return firstValidJsonArray;
+}
+
+/**
+ * Extract a balanced top-level JSON array from text that may include prose,
+ * bracketed notes/citations (e.g. `[Paris]`), or markdown fences.
+ * Scans candidate `[...]` blocks until one parses as valid JSON.
+ */
+export function extractBalancedJsonArray(text: string, maxBytes = 256 * 1024): string | null {
+  const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match = fencePattern.exec(text);
+  while (match !== null) {
+    const fencedCandidate = scanBalancedJsonArray(match[1], maxBytes);
+    if (fencedCandidate !== null) {
+      return fencedCandidate;
+    }
+    match = fencePattern.exec(text);
+  }
+
+  return scanBalancedJsonArray(text, maxBytes);
 }
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -159,18 +221,40 @@ export function sanitizeDownloadFilename(name: string, fallback = "trip"): strin
 }
 
 /**
- * Parse a human-readable time string (e.g., "9:00 AM", "2:30 PM", "14:15")
- * into bounded 24-hour clock components. Falls back to 09:00 on unparseable input.
+ * Parse a human-readable time string (e.g., "9:00 AM", "Day 1 - 2:30 PM", "14:15")
+ * into bounded 24-hour clock components. Prefers explicit HH:MM or H AM/PM matches
+ * so leading non-time digits (e.g. "Day 1") are never misparsed as hours.
+ * Falls back to 09:00 on unparseable input.
  */
 export function parseTimeOfDay(timeStr: string): { readonly hours: number; readonly minutes: number } {
-  const timeMatch = timeStr.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
-  if (!timeMatch) {
+  let rawHours: string | undefined;
+  let rawMinutes = "0";
+  let meridiem: string | undefined;
+
+  const hhmmMatch = timeStr.match(/\b(\d{1,2}):(\d{2})\s*(AM|PM)?\b/i);
+  if (hhmmMatch) {
+    rawHours = hhmmMatch[1];
+    rawMinutes = hhmmMatch[2];
+    meridiem = hhmmMatch[3]?.toUpperCase();
+  } else {
+    const meridiemOnlyMatch = timeStr.match(/\b(\d{1,2})\s*(AM|PM)\b/i);
+    if (meridiemOnlyMatch) {
+      rawHours = meridiemOnlyMatch[1];
+      meridiem = meridiemOnlyMatch[2]?.toUpperCase();
+    } else {
+      const bareHourMatch = timeStr.match(/^\s*(\d{1,2})\s*$/);
+      if (bareHourMatch) {
+        rawHours = bareHourMatch[1];
+      }
+    }
+  }
+
+  if (!rawHours) {
     return { hours: 9, minutes: 0 };
   }
 
-  let hours = Number.parseInt(timeMatch[1], 10);
-  let minutes = Number.parseInt(timeMatch[2] ?? "0", 10);
-  const meridiem = timeMatch[3]?.toUpperCase();
+  let hours = Number.parseInt(rawHours, 10);
+  let minutes = Number.parseInt(rawMinutes, 10);
 
   if (!Number.isFinite(hours) || !Number.isFinite(minutes)) {
     return { hours: 9, minutes: 0 };

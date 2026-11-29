@@ -66,11 +66,24 @@ export function sanitizeExternalUrl(
     return null;
   }
 
+  // Reject non-default ports (WHATWG URL normalizes :443 for https: and :80 for http: to "")
+  if (scheme === "https:" && parsed.port !== "" && parsed.port !== "443") {
+    return null;
+  }
+  if (
+    scheme === "http:" &&
+    (context !== "external_link" || options.allowedHosts !== undefined) &&
+    parsed.port !== "" &&
+    parsed.port !== "80"
+  ) {
+    return null;
+  }
+
   if (!parsed.hostname) {
     return null;
   }
 
-  if (options.allowedHosts && options.allowedHosts.length > 0) {
+  if (options.allowedHosts !== undefined) {
     const normalizedHost = parsed.hostname.toLowerCase();
     const allowed = options.allowedHosts.some((host) => host.toLowerCase() === normalizedHost);
     if (!allowed) {
@@ -112,6 +125,39 @@ export function sanitizeCssHexColor(color: string | undefined | null): string | 
   if (typeof color !== "string") return null;
   const trimmed = color.trim();
   return CSS_HEX_COLOR_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+const NAMED_BADGE_COLORS: Record<string, string> = {
+  blue: "bg-blue-600",
+  orange: "bg-orange-500",
+  purple: "bg-purple-600",
+  red: "bg-red-600",
+  green: "bg-green-600",
+  yellow: "bg-yellow-500",
+  pink: "bg-pink-500",
+  indigo: "bg-indigo-600",
+  teal: "bg-teal-600",
+  cyan: "bg-cyan-600",
+  emerald: "bg-emerald-600",
+  amber: "bg-amber-500",
+};
+
+/**
+ * Resolve an itinerary stop color to either a sanitized CSS `#hex` background or
+ * an allowlisted Tailwind background class, safely ignoring `Object.prototype` keys.
+ */
+export function resolveBadgeColor(
+  color: string | undefined | null
+): { readonly className?: string; readonly hexColor?: string } {
+  const safeHex = sanitizeCssHexColor(color);
+  if (safeHex) {
+    return { hexColor: safeHex };
+  }
+  const normalized = typeof color === "string" ? color.trim().toLowerCase() : "";
+  const namedClass = Object.hasOwn(NAMED_BADGE_COLORS, normalized)
+    ? NAMED_BADGE_COLORS[normalized]
+    : undefined;
+  return { className: namedClass ?? "bg-blue-600" };
 }
 
 /**

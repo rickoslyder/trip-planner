@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { MapPin, Hotel, Landmark, Utensils, TreePine, Rocket, Sparkles } from "lucide-react";
 import { TripStyle } from "@/types";
+import { DOMAIN_BOUNDS } from "@/lib/state/security-policy";
 import LocationTypeahead from "@/components/LocationTypeahead";
 
 interface Props {
@@ -179,7 +180,10 @@ export default function SetupForm({ onGenerate }: Props) {
             <div className="mt-3">
               <textarea
                 value={customStyleText}
-                onChange={(e) => setCustomStyleText(e.target.value)}
+                maxLength={DOMAIN_BOUNDS.maxCustomStyleLength}
+                onChange={(e) =>
+                  setCustomStyleText(e.target.value.slice(0, DOMAIN_BOUNDS.maxCustomStyleLength))
+                }
                 placeholder="Describe your ideal trip... e.g., 'romantic anniversary trip with wine tastings and sunset views' or 'kid-friendly adventure with theme parks and interactive museums'"
                 className="w-full bg-white border border-purple-200 rounded-xl p-3 text-sm text-slate-800 focus:ring-2 focus:ring-purple-500 outline-none shadow-sm resize-none"
                 rows={3}

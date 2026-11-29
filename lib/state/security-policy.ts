@@ -29,13 +29,23 @@ export const URL_SCHEME_POLICY: readonly UrlSchemeRule[] = [
   { scheme: "blob:", allowExternalLink: false, allowImageSrc: false, allowExternalFetch: false },
 ] as const;
 
+export const EXTERNAL_FETCH_HOST_GROUPS = {
+  pexels: ["api.pexels.com"],
+  openMeteoGeocoding: ["geocoding-api.open-meteo.com"],
+  openMeteoForecast: ["api.open-meteo.com"],
+  exchangeRate: ["api.exchangerate-api.com"],
+  photon: ["photon.komoot.io"],
+} as const;
+
 export const ALLOWED_EXTERNAL_FETCH_HOSTS = [
-  "api.pexels.com",
-  "geocoding-api.open-meteo.com",
-  "api.open-meteo.com",
-  "api.exchangerate-api.com",
-  "photon.komoot.io",
+  ...EXTERNAL_FETCH_HOST_GROUPS.pexels,
+  ...EXTERNAL_FETCH_HOST_GROUPS.openMeteoGeocoding,
+  ...EXTERNAL_FETCH_HOST_GROUPS.openMeteoForecast,
+  ...EXTERNAL_FETCH_HOST_GROUPS.exchangeRate,
+  ...EXTERNAL_FETCH_HOST_GROUPS.photon,
 ] as const;
+
+export type AllowedExternalFetchHost = (typeof ALLOWED_EXTERNAL_FETCH_HOSTS)[number];
 
 export const ALLOWED_IMAGE_HOSTS = ["images.pexels.com"] as const;
 
@@ -50,44 +60,6 @@ export const ALLOWED_DEEPLINK_HOSTS = [
 
 export const TRIP_STYLES = ["culture", "food", "nature", "custom"] as const;
 export type CanonicalTripStyle = (typeof TRIP_STYLES)[number];
-
-export type ShareCodecVersionTag = "v1";
-
-export interface ShareCodecSpec {
-  readonly tag: ShareCodecVersionTag;
-  readonly supported: boolean;
-  readonly maxEncodedChars: number;
-  readonly maxDecodedBytes: number;
-  readonly maxStops: number;
-  readonly maxChecklistItems: number;
-}
-
-export const SHARE_CODEC_VERSIONS: readonly ShareCodecSpec[] = [
-  {
-    tag: "v1",
-    supported: true,
-    maxEncodedChars: 24576,
-    maxDecodedBytes: 16384,
-    maxStops: 12,
-    maxChecklistItems: 50,
-  },
-] as const;
-
-export interface StorageSchemaSpec {
-  readonly version: number;
-  readonly supported: boolean;
-  readonly maxSavedTrips: number;
-  readonly maxRawBytes: number;
-}
-
-export const STORAGE_SCHEMA_VERSIONS: readonly StorageSchemaSpec[] = [
-  {
-    version: 1,
-    supported: true,
-    maxSavedTrips: 10,
-    maxRawBytes: 524288,
-  },
-] as const;
 
 export const DOMAIN_BOUNDS = {
   minStops: 1,
@@ -111,6 +83,49 @@ export const DOMAIN_BOUNDS = {
   minLongitude: -180,
   maxLongitude: 180,
 } as const;
+
+export type ShareCodecVersionTag = "v1";
+
+export interface ShareCodecSpec {
+  readonly tag: ShareCodecVersionTag;
+  readonly supported: boolean;
+  readonly maxEncodedChars: number;
+  readonly maxDecodedBytes: number;
+  readonly maxStops: number;
+  readonly maxChecklistItems: number;
+}
+
+export const SHARE_CODEC_VERSIONS: readonly ShareCodecSpec[] = [
+  {
+    tag: "v1",
+    supported: true,
+    maxEncodedChars: DOMAIN_BOUNDS.maxShareEncodedChars,
+    maxDecodedBytes: DOMAIN_BOUNDS.maxShareDecodedBytes,
+    maxStops: DOMAIN_BOUNDS.maxStops,
+    maxChecklistItems: DOMAIN_BOUNDS.maxChecklistItems,
+  },
+] as const;
+
+export interface StorageSchemaSpec {
+  readonly version: number;
+  readonly supported: boolean;
+  readonly maxSavedTrips: number;
+  readonly maxRawBytes: number;
+}
+
+export const STORAGE_SCHEMA_VERSIONS: readonly StorageSchemaSpec[] = [
+  {
+    version: 1,
+    supported: true,
+    maxSavedTrips: DOMAIN_BOUNDS.maxSavedTrips,
+    maxRawBytes: 524288,
+  },
+] as const;
+
+export function isAllowedExternalFetchHost(host: string): boolean {
+  const normalized = host.toLowerCase();
+  return ALLOWED_EXTERNAL_FETCH_HOSTS.some((allowed) => allowed === normalized);
+}
 
 export function lookupSchemeRule(scheme: string): UrlSchemeRule | undefined {
   const normalized = scheme.toLowerCase();

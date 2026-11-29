@@ -10,6 +10,7 @@ import {
   exportToPDF,
   downloadICSFile,
 } from "@/lib/share";
+import type { StorageWriteResult } from "@/lib/storage";
 import type { ItineraryStep, ChecklistItem, TripStyle } from "@/types";
 
 interface Props {
@@ -19,7 +20,7 @@ interface Props {
   itinerary: ItineraryStep[];
   checklist: ChecklistItem[];
   tripDate?: Date;
-  onSaveTrip?: () => boolean;
+  onSaveTrip?: () => StorageWriteResult;
   onOpenSavedTrips?: () => void;
   hasSavedTrips?: boolean;
 }
@@ -75,9 +76,9 @@ export default function TripActions({
   const handleExportPDF = () => {
     const opened = exportToPDF(city, basecamp, itinerary, checklist);
     if (opened) {
-      toast.success("Printable itinerary opened in new tab");
+      toast.success("Printable itinerary opened — press Ctrl/Cmd+P to save as PDF");
     } else {
-      toast.error("Popup blocked — please allow popups to export PDF");
+      toast.error("Unable to open printable itinerary");
     }
   };
 
@@ -88,11 +89,13 @@ export default function TripActions({
 
   const handleSave = () => {
     if (onSaveTrip) {
-      const saved = onSaveTrip();
-      if (saved) {
+      const result = onSaveTrip();
+      if (result.ok) {
         toast.success("Trip saved!");
-      } else {
+      } else if (result.quotaExceeded) {
         toast.error("Storage full — could not save trip");
+      } else {
+        toast.error(result.error || "Could not save trip");
       }
     }
   };

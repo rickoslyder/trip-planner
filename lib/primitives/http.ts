@@ -6,10 +6,15 @@
 
 import { safeJsonParse, utf8ByteLength } from "@/lib/primitives/safe-json";
 import { sanitizeExternalUrl } from "@/lib/primitives/safe-url";
+import {
+  ALLOWED_EXTERNAL_FETCH_HOSTS,
+  isAllowedExternalFetchHost,
+} from "@/lib/state/security-policy";
 
 export type HttpErrorKind =
   | "invalid_url"
   | "disallowed_host"
+  | "redirect_blocked"
   | "timeout"
   | "aborted"
   | "network"
@@ -96,6 +101,7 @@ async function readBoundedResponseText(
   if (contentLengthHeader) {
     const declaredBytes = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
       return { ok: false, message: "Response exceeds maximum byte limit" };
     }
   }
@@ -151,7 +157,20 @@ async function executeJsonFetch(
   const { signal, didTimeout, cleanup } = createTimeoutController(timeoutMs, externalSignal);
 
   try {
-    const response = await fetch(url, { ...init, signal });
+    const response = await fetch(url, { ...init, redirect: "manual", signal });
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        kind: "redirect_blocked",
+        status: response.status,
+        message: "HTTP redirects are not allowed",
+      };
+    }
+
     const textResult = await readBoundedResponseText(response, maxBytes);
     if (!textResult.ok) {
       return {
@@ -221,8 +240,22 @@ export async function fetchExternalJson(
     return { ok: false, kind: "invalid_url", message: "URL rejected by security policy" };
   }
 
-  const hostChecked = sanitizeExternalUrl(rawUrl, {
-    allowedHosts: options.allowedHosts,
+  // Enforce the canonical live policy table from lib/state/security-policy.ts as the
+  // non-bypassable ceiling, intersected with the caller's narrowed host subset.
+  const canonicalChecked = sanitizeExternalUrl(rawUrl, {
+    allowedHosts: ALLOWED_EXTERNAL_FETCH_HOSTS,
+    allowHttp: false,
+    context: "external_fetch",
+  });
+  if (!canonicalChecked) {
+    return { ok: false, kind: "disallowed_host", message: "Host is not in canonical allowlist" };
+  }
+
+  const effectiveAllowedHosts = options.allowedHosts.filter((host) =>
+    isAllowedExternalFetchHost(host)
+  );
+  const hostChecked = sanitizeExternalUrl(canonicalChecked, {
+    allowedHosts: effectiveAllowedHosts,
     allowHttp: false,
     context: "external_fetch",
   });
@@ -235,6 +268,7 @@ export async function fetchExternalJson(
     {
       method: "GET",
       headers: options.headers,
+      redirect: "manual",
     },
     options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     options.maxBytes ?? DEFAULT_MAX_BYTES,

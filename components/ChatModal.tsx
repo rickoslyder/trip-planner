@@ -5,6 +5,8 @@ import { Bot, X, Send } from "lucide-react";
 import { chatWithAI } from "@/lib/gemini";
 import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
 import { transitionChatTurn, type ChatTurnState } from "@/lib/state/client-session";
+import { DOMAIN_BOUNDS } from "@/lib/state/security-policy";
+import { appendBoundedChatExchange, boundChatHistory, truncateText } from "@/lib/validation";
 import type { ChatHistoryTurn, ChatMessage, ItineraryStep } from "@/types";
 
 interface Props {
@@ -62,7 +64,7 @@ export default function ChatModal({ city, basecamp, itinerary, isOpen, onClose }
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    const userMsg = input.trim();
+    const userMsg = truncateText(input.trim(), DOMAIN_BOUNDS.maxChatMessageLength);
     if (!userMsg) return;
 
     // Canonical single-inflight mutex enforced via state machine
@@ -71,7 +73,7 @@ export default function ChatModal({ city, basecamp, itinerary, isOpen, onClose }
     }
 
     const token = requestGuardRef.current.begin();
-    const historySnapshot = geminiHistory;
+    const historySnapshot = boundChatHistory(geminiHistory);
 
     setInput("");
     setHistory((prev) => [...prev, { role: "user", text: userMsg }]);
@@ -85,11 +87,7 @@ export default function ChatModal({ city, basecamp, itinerary, isOpen, onClose }
         return;
       }
 
-      setGeminiHistory((prev) => [
-        ...prev,
-        { role: "user", parts: [{ text: userMsg }] },
-        { role: "model", parts: [{ text: response }] },
-      ]);
+      setGeminiHistory((prev) => appendBoundedChatExchange(prev, userMsg, response));
       setHistory((prev) => [...prev, { role: "ai", text: response }]);
       applyTurnTransition("receive_ok");
     } catch (err) {
@@ -100,10 +98,11 @@ export default function ChatModal({ city, basecamp, itinerary, isOpen, onClose }
         applyTurnTransition("abort");
         return;
       }
-      setHistory((prev) => [
-        ...prev,
-        { role: "ai", text: "Error connecting to AI. Please try again." },
-      ]);
+      const errorMessage =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message
+          : "Error connecting to AI. Please try again.";
+      setHistory((prev) => [...prev, { role: "ai", text: errorMessage }]);
       applyTurnTransition("receive_error");
     }
   };
@@ -168,6 +167,7 @@ export default function ChatModal({ city, basecamp, itinerary, isOpen, onClose }
             <input
               type="text"
               value={input}
+              maxLength={DOMAIN_BOUNDS.maxChatMessageLength}
               onChange={(e) => setInput(e.target.value)}
               placeholder={loading ? "Waiting for response..." : `Ask about ${city}...`}
               disabled={loading}
