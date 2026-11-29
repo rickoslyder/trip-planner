@@ -1,0 +1,15 @@
+.git
+.gitignore
+.next
+node_modules
+coverage
+out
+build
+formal
+tests
+scripts
+states
+.env*
+*.log
+*.tsbuildinfo
+.DS_Store

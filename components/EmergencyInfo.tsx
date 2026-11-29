@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { AlertTriangle, Phone, ChevronDown, ChevronUp, Shield } from "lucide-react";
-import { EmergencyInfo as EmergencyInfoType } from "@/types";
+import { sanitizeTelHref } from "@/lib/primitives/safe-url";
+import type { EmergencyInfo as EmergencyInfoType } from "@/types";
 
 interface Props {
   emergencyInfo: EmergencyInfoType | null;
@@ -14,6 +15,11 @@ export default function EmergencyInfo({ emergencyInfo }: Props) {
   if (!emergencyInfo) {
     return null;
   }
+
+  const universalHref = sanitizeTelHref(emergencyInfo.emergencyNumber) ?? "tel:112";
+  const policeHref = sanitizeTelHref(emergencyInfo.police) ?? universalHref;
+  const ambulanceHref = sanitizeTelHref(emergencyInfo.ambulance) ?? universalHref;
+  const fireHref = sanitizeTelHref(emergencyInfo.fire) ?? universalHref;
 
   return (
     <div className="bg-white rounded-2xl shadow-sm border border-slate-100 mb-4 overflow-hidden">
@@ -41,7 +47,7 @@ export default function EmergencyInfo({ emergencyInfo }: Props) {
         <div className="px-4 pb-4 space-y-2">
           {/* Universal Emergency */}
           <a
-            href={`tel:${emergencyInfo.emergencyNumber}`}
+            href={universalHref}
             className="flex items-center justify-between p-3 bg-red-50 border border-red-100 rounded-xl hover:bg-red-100 transition"
           >
             <div className="flex items-center gap-2">
@@ -59,7 +65,7 @@ export default function EmergencyInfo({ emergencyInfo }: Props) {
           {/* Individual Services */}
           <div className="grid grid-cols-3 gap-2">
             <a
-              href={`tel:${emergencyInfo.police}`}
+              href={policeHref}
               className="flex flex-col items-center p-3 bg-blue-50 border border-blue-100 rounded-xl hover:bg-blue-100 transition"
             >
               <span className="text-[10px] text-blue-600 mb-1">Police</span>
@@ -68,7 +74,7 @@ export default function EmergencyInfo({ emergencyInfo }: Props) {
               </span>
             </a>
             <a
-              href={`tel:${emergencyInfo.ambulance}`}
+              href={ambulanceHref}
               className="flex flex-col items-center p-3 bg-green-50 border border-green-100 rounded-xl hover:bg-green-100 transition"
             >
               <span className="text-[10px] text-green-600 mb-1">Ambulance</span>
@@ -77,7 +83,7 @@ export default function EmergencyInfo({ emergencyInfo }: Props) {
               </span>
             </a>
             <a
-              href={`tel:${emergencyInfo.fire}`}
+              href={fireHref}
               className="flex flex-col items-center p-3 bg-orange-50 border border-orange-100 rounded-xl hover:bg-orange-100 transition"
             >
               <span className="text-[10px] text-orange-600 mb-1">Fire</span>

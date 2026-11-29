@@ -137,16 +137,24 @@ const CITY_COUNTRIES: Record<string, string> = {
  */
 export function getEmergencyInfo(city: string): EmergencyInfo | null {
   const normalizedCity = city.toLowerCase().trim();
+  const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
 
-  // First try to find the country from the city
-  const country = CITY_COUNTRIES[normalizedCity];
+  // First try to find the country from the city (exact or "City, Country" primary token)
+  const country = CITY_COUNTRIES[normalizedCity] ?? CITY_COUNTRIES[primarySegment];
   if (country && EMERGENCY_DATA[country]) {
     return EMERGENCY_DATA[country];
   }
 
-  // Try treating the input as a country name
+  // Try treating the input (or trailing country segment) as a country name
   if (EMERGENCY_DATA[normalizedCity]) {
     return EMERGENCY_DATA[normalizedCity];
+  }
+  const segments = normalizedCity.split(",").map((s) => s.trim()).filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i];
+    if (EMERGENCY_DATA[seg]) {
+      return EMERGENCY_DATA[seg];
+    }
   }
 
   // Default fallback - most countries use 112 as emergency number
@@ -164,6 +172,7 @@ export function getEmergencyInfo(city: string): EmergencyInfo | null {
  */
 export function getCountryFromCity(city: string): string {
   const normalizedCity = city.toLowerCase().trim();
-  const country = CITY_COUNTRIES[normalizedCity];
+  const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
+  const country = CITY_COUNTRIES[normalizedCity] ?? CITY_COUNTRIES[primarySegment];
   return country ? country.charAt(0).toUpperCase() + country.slice(1) : "Unknown";
 }

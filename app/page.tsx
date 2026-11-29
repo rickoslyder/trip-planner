@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { Rocket, Undo, Hotel, MapPin, MessageCircle } from "lucide-react";
 import SetupForm from "@/components/SetupForm";
 import ItineraryView from "@/components/ItineraryView";
@@ -11,12 +11,37 @@ import EmergencyInfo from "@/components/EmergencyInfo";
 import TripActions from "@/components/TripActions";
 import SavedTripsModal from "@/components/SavedTripsModal";
 import { useToast } from "@/components/Toast";
-import { generateItinerary } from "@/lib/gemini";
-import { fetchWeather, getTimezone } from "@/lib/weather";
 import { getCurrencyInfo } from "@/lib/currency";
+import { getGoogleMapsSearchLink } from "@/lib/deeplinks";
 import { getEmergencyInfo } from "@/lib/emergency";
-import { getSavedTrips, saveTrip, deleteTrip, saveCurrentTrip, loadCurrentTrip, clearCurrentTrip } from "@/lib/storage";
-import { ItineraryStep, ChecklistItem, TripStyle, WeatherData, CurrencyInfo, EmergencyInfo as EmergencyInfoType, SavedTrip } from "@/types";
+import { generateItinerary } from "@/lib/gemini";
+import { createLatestRequestGuard } from "@/lib/primitives/request-guard";
+import { copyToClipboard, extractSharedTripFromLocation } from "@/lib/share";
+import {
+  computeNextChecklistId,
+  INITIAL_CLIENT_SESSION,
+  reduceClientSession,
+  type ClientSessionEvent,
+  type ClientSessionState,
+} from "@/lib/state/client-session";
+import {
+  clearCurrentTrip,
+  deleteTrip,
+  getSavedTrips,
+  loadCurrentTrip,
+  saveCurrentTripSafe,
+  saveTripSafe,
+} from "@/lib/storage";
+import { fetchWeatherAndTimezone } from "@/lib/weather";
+import type {
+  ItineraryStep,
+  ChecklistItem,
+  TripStyle,
+  WeatherData,
+  CurrencyInfo,
+  EmergencyInfo as EmergencyInfoType,
+  SavedTrip,
+} from "@/types";
 
 const INITIAL_CHECKLIST: ChecklistItem[] = [
   { id: 1, text: "Cash & Local Currency", done: false },
@@ -35,7 +60,8 @@ const LOADING_MESSAGES = [
 
 export default function Home() {
   const { toast } = useToast();
-  const [view, setView] = useState<"setup" | "loading" | "itinerary">("setup");
+  const [session, setSession] = useState<ClientSessionState>(INITIAL_CLIENT_SESSION);
+  const sessionRef = useRef<ClientSessionState>(INITIAL_CLIENT_SESSION);
   const [data, setData] = useState<ItineraryStep[]>([]);
   const [city, setCity] = useState("");
   const [basecamp, setBasecamp] = useState("");
@@ -45,40 +71,128 @@ export default function Home() {
   const [checklist, setChecklist] = useState<ChecklistItem[]>(INITIAL_CHECKLIST);
   const [loadingMessage, setLoadingMessage] = useState(LOADING_MESSAGES[0]);
 
-  // New state for widgets
+  // Widget state
   const [weather, setWeather] = useState<WeatherData | null>(null);
   const [timezone, setTimezone] = useState<string | null>(null);
   const [currencyInfo, setCurrencyInfo] = useState<CurrencyInfo | null>(null);
   const [emergencyInfo, setEmergencyInfo] = useState<EmergencyInfoType | null>(null);
 
-  // Saved trips
+  // Saved trips & checklist counter
   const [savedTrips, setSavedTrips] = useState<SavedTrip[]>([]);
   const [savedTripsOpen, setSavedTripsOpen] = useState(false);
-  const [nextChecklistId, setNextChecklistId] = useState(4);
+  const nextChecklistIdRef = useRef(computeNextChecklistId(INITIAL_CHECKLIST));
 
-  // Load saved trips on mount
-  useEffect(() => {
-    setSavedTrips(getSavedTrips());
+  // Dedicated request-race guards for generation & destination enrichment
+  const generationGuardRef = useRef(createLatestRequestGuard());
+  const enrichmentGuardRef = useRef(createLatestRequestGuard());
 
-    // Try to restore current trip
-    const current = loadCurrentTrip();
-    if (current && current.itinerary.length > 0) {
-      setCity(current.city);
-      setBasecamp(current.basecamp);
-      setTripStyle(current.style);
-      setData(current.itinerary);
-      setChecklist(current.checklist);
-      setView("itinerary");
+  const view = session.view;
 
-      // Fetch additional data
-      fetchTripData(current.city);
+  const dispatchSession = useCallback(
+    (event: ClientSessionEvent, requestId?: number): { applied: boolean; next: ClientSessionState } => {
+      const outcome = reduceClientSession(sessionRef.current, event, requestId);
+      if (outcome.applied) {
+        sessionRef.current = outcome.next;
+        setSession(outcome.next);
+      }
+      return outcome;
+    },
+    []
+  );
+
+  // Declared before mount effect to avoid react-hooks/immutability TDZ warnings
+  const fetchTripData = useCallback(async (cityName: string) => {
+    const token = enrichmentGuardRef.current.begin();
+
+    // Clear stale widgets immediately when city changes
+    setWeather(null);
+    setTimezone(null);
+    setCurrencyInfo(null);
+    setEmergencyInfo(getEmergencyInfo(cityName));
+
+    const [weatherAndTz, currency] = await Promise.all([
+      fetchWeatherAndTimezone(cityName, token.signal),
+      getCurrencyInfo(cityName, token.signal),
+    ]);
+
+    if (!token.isCurrent()) {
+      return;
     }
+
+    setWeather(weatherAndTz.weather);
+    setTimezone(weatherAndTz.timezone);
+    setCurrencyInfo(currency);
   }, []);
+
+  // Abort all in-flight work on unmount
+  useEffect(() => {
+    const genGuard = generationGuardRef.current;
+    const enrichGuard = enrichmentGuardRef.current;
+    return () => {
+      genGuard.cancel();
+      enrichGuard.cancel();
+    };
+  }, []);
+
+  // Hydrate saved trips, check for shared URL import, or restore current trip
+  useEffect(() => {
+    let mounted = true;
+
+    const hydrateClientState = () => {
+      if (!mounted) return;
+      setSavedTrips(getSavedTrips());
+
+      if (typeof window !== "undefined") {
+        const sharedResult = extractSharedTripFromLocation(
+          window.location.search,
+          window.location.hash
+        );
+        if (sharedResult !== null) {
+          if (sharedResult.ok) {
+            const imported = sharedResult.trip;
+            generationGuardRef.current.cancel();
+            setCity(imported.city);
+            setBasecamp(imported.basecamp);
+            setTripStyle(imported.style);
+            setData(imported.itinerary);
+            const importedChecklist =
+              imported.checklist.length > 0 ? imported.checklist : INITIAL_CHECKLIST;
+            setChecklist(importedChecklist);
+            nextChecklistIdRef.current = computeNextChecklistId(importedChecklist);
+            dispatchSession("import_shared_trip");
+            toast.success(`Imported shared ${imported.city} trip!`);
+            void fetchTripData(imported.city);
+            return;
+          }
+          toast.error("Shared trip link was invalid or corrupted");
+        }
+      }
+
+      const current = loadCurrentTrip();
+      if (current && current.itinerary.length > 0) {
+        setCity(current.city);
+        setBasecamp(current.basecamp);
+        setTripStyle(current.style);
+        setData(current.itinerary);
+        const restoredChecklist =
+          current.checklist.length > 0 ? current.checklist : INITIAL_CHECKLIST;
+        setChecklist(restoredChecklist);
+        nextChecklistIdRef.current = computeNextChecklistId(restoredChecklist);
+        dispatchSession("load_saved_trip");
+        void fetchTripData(current.city);
+      }
+    };
+
+    queueMicrotask(hydrateClientState);
+    return () => {
+      mounted = false;
+    };
+  }, [dispatchSession, fetchTripData, toast]);
 
   // Auto-save current trip on changes
   useEffect(() => {
     if (view === "itinerary" && data.length > 0) {
-      saveCurrentTrip(city, basecamp, tripStyle, data, checklist);
+      saveCurrentTripSafe(city, basecamp, tripStyle, data, checklist);
     }
   }, [view, city, basecamp, tripStyle, data, checklist]);
 
@@ -95,53 +209,62 @@ export default function Home() {
     return () => clearInterval(interval);
   }, [view]);
 
-  const fetchTripData = async (cityName: string) => {
-    // Fetch weather
-    const weatherData = await fetchWeather(cityName);
-    setWeather(weatherData);
+  const handleGenerate = async (
+    c: string,
+    b: string,
+    style: TripStyle,
+    customStyle?: string
+  ) => {
+    const token = generationGuardRef.current.begin();
+    const { next } = dispatchSession("submit_generate");
+    const sessionRequestId = next.activeRequestId;
 
-    // Get timezone
-    const tz = await getTimezone(cityName);
-    setTimezone(tz);
-
-    // Get currency info
-    const currency = await getCurrencyInfo(cityName);
-    setCurrencyInfo(currency);
-
-    // Get emergency info
-    const emergency = getEmergencyInfo(cityName);
-    setEmergencyInfo(emergency);
-  };
-
-  const handleGenerate = async (c: string, b: string, style: TripStyle, customStyle?: string) => {
     setCity(c);
     setBasecamp(b);
     setTripStyle(style);
-    setView("loading");
     setLoadingMessage(LOADING_MESSAGES[0]);
 
     try {
-      // Start fetching trip data in parallel with itinerary
-      fetchTripData(c);
+      void fetchTripData(c);
 
-      const result = await generateItinerary(c, b, style, customStyle);
+      const result = await generateItinerary(c, b, style, customStyle, {
+        signal: token.signal,
+      });
+
+      if (!token.isCurrent()) {
+        return;
+      }
+
+      const applied = dispatchSession("generate_success", sessionRequestId).applied;
+      if (!applied) {
+        return;
+      }
+
       setData(result);
-      setView("itinerary");
+      setChatKey((prev) => prev + 1);
       toast.success("Itinerary generated!");
     } catch (error) {
-      console.error(error);
+      if (!token.isCurrent()) {
+        return;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        dispatchSession("generate_cancelled", sessionRequestId);
+        return;
+      }
       toast.error(error instanceof Error ? error.message : "Failed to generate trip");
-      setView("setup");
+      dispatchSession("generate_failure", sessionRequestId);
     }
   };
 
   const reset = () => {
+    generationGuardRef.current.cancel();
+    enrichmentGuardRef.current.cancel();
+    dispatchSession("reset");
     setData([]);
-    setView("setup");
     setChatOpen(false);
     setChatKey((prev) => prev + 1);
     setChecklist(INITIAL_CHECKLIST);
-    setNextChecklistId(4);
+    nextChecklistIdRef.current = computeNextChecklistId(INITIAL_CHECKLIST);
     setWeather(null);
     setTimezone(null);
     setCurrencyInfo(null);
@@ -157,8 +280,9 @@ export default function Home() {
   };
 
   const addChecklistItem = (text: string) => {
-    setChecklist((prev) => [...prev, { id: nextChecklistId, text, done: false }]);
-    setNextChecklistId((prev) => prev + 1);
+    const assignedId = nextChecklistIdRef.current;
+    nextChecklistIdRef.current += 1;
+    setChecklist((prev) => [...prev, { id: assignedId, text, done: false }]);
   };
 
   const removeChecklistItem = (id: number) => {
@@ -167,7 +291,7 @@ export default function Home() {
 
   const resetChecklist = () => {
     setChecklist(INITIAL_CHECKLIST);
-    setNextChecklistId(4);
+    nextChecklistIdRef.current = computeNextChecklistId(INITIAL_CHECKLIST);
   };
 
   // Stop handlers
@@ -192,20 +316,24 @@ export default function Home() {
   };
 
   // Save trip handlers
-  const handleSaveTrip = () => {
-    saveTrip(city, basecamp, tripStyle, data, checklist);
+  const handleSaveTrip = (): boolean => {
+    const { write } = saveTripSafe(city, basecamp, tripStyle, data, checklist);
     setSavedTrips(getSavedTrips());
+    return write.ok;
   };
 
   const handleLoadTrip = (trip: SavedTrip) => {
+    generationGuardRef.current.cancel();
+    dispatchSession("load_saved_trip");
     setCity(trip.city);
     setBasecamp(trip.basecamp);
     setTripStyle(trip.style);
     setData(trip.itinerary);
-    setChecklist(trip.checklist);
-    setView("itinerary");
+    const loadedChecklist = trip.checklist.length > 0 ? trip.checklist : INITIAL_CHECKLIST;
+    setChecklist(loadedChecklist);
+    nextChecklistIdRef.current = computeNextChecklistId(loadedChecklist);
     setChatKey((prev) => prev + 1);
-    fetchTripData(trip.city);
+    void fetchTripData(trip.city);
   };
 
   const handleDeleteTrip = (tripId: string) => {
@@ -213,9 +341,13 @@ export default function Home() {
     setSavedTrips(getSavedTrips());
   };
 
-  const copyAddress = (text: string) => {
-    navigator.clipboard.writeText(text);
-    toast.success("Address copied!");
+  const copyAddress = async (text: string) => {
+    const copied = await copyToClipboard(text);
+    if (copied) {
+      toast.success("Address copied!");
+    } else {
+      toast.error("Failed to copy address");
+    }
   };
 
   return (
@@ -235,6 +367,7 @@ export default function Home() {
             <TripActions
               city={city}
               basecamp={basecamp}
+              tripStyle={tripStyle}
               itinerary={data}
               checklist={checklist}
               onSaveTrip={handleSaveTrip}
@@ -356,13 +489,13 @@ export default function Home() {
               </div>
               <div className="flex gap-2">
                 <button
-                  onClick={() => copyAddress(basecamp)}
+                  onClick={() => void copyAddress(basecamp)}
                   className="h-10 px-4 rounded-xl bg-slate-100 text-slate-700 font-semibold text-xs border border-slate-200 hover:bg-slate-200 transition"
                 >
                   Copy
                 </button>
                 <a
-                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(basecamp)}`}
+                  href={getGoogleMapsSearchLink(basecamp)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="h-10 w-10 flex items-center justify-center rounded-xl bg-blue-700 text-white font-bold shadow-lg hover:bg-blue-800 transition"

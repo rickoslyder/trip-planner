@@ -1,10 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { ItineraryStep, ChecklistItem } from "@/types";
 import { MapPin, Check, Rocket, Briefcase, Copy, Car, Navigation, Map, ChevronUp, ChevronDown, X, Plus, StickyNote } from "lucide-react";
 import { useToast } from "@/components/Toast";
 import { getUberLink, getSmartMapsLink, getWazeLink } from "@/lib/deeplinks";
+import {
+  DEFAULT_FALLBACK_IMAGE_URL,
+  sanitizeCssHexColor,
+  sanitizeImageUrl,
+} from "@/lib/primitives/safe-url";
+import { copyToClipboard } from "@/lib/share";
+import type { ItineraryStep, ChecklistItem } from "@/types";
 
 interface Props {
   data: ItineraryStep[];
@@ -15,6 +21,29 @@ interface Props {
   onResetChecklist?: () => void;
   onUpdateNote?: (stopId: number, note: string) => void;
   onReorderStop?: (stopId: number, direction: "up" | "down") => void;
+}
+
+const NAMED_COLORS: Record<string, string> = {
+  blue: "bg-blue-600",
+  orange: "bg-orange-500",
+  purple: "bg-purple-600",
+  red: "bg-red-600",
+  green: "bg-green-600",
+  yellow: "bg-yellow-500",
+  pink: "bg-pink-500",
+  indigo: "bg-indigo-600",
+  teal: "bg-teal-600",
+  cyan: "bg-cyan-600",
+  emerald: "bg-emerald-600",
+  amber: "bg-amber-500",
+};
+
+function getColorStyle(color: string): { className?: string; style?: React.CSSProperties } {
+  const safeHex = sanitizeCssHexColor(color);
+  if (safeHex) {
+    return { style: { backgroundColor: safeHex } };
+  }
+  return { className: NAMED_COLORS[color.toLowerCase()] || "bg-blue-600" };
 }
 
 export default function ItineraryView({
@@ -32,9 +61,13 @@ export default function ItineraryView({
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [noteText, setNoteText] = useState("");
 
-  const copyAddress = (text: string) => {
-    navigator.clipboard.writeText(text);
-    toast.success("Address copied!");
+  const copyAddress = async (text: string) => {
+    const copied = await copyToClipboard(text);
+    if (copied) {
+      toast.success("Address copied!");
+    } else {
+      toast.error("Failed to copy address");
+    }
   };
 
   const handleAddChecklistItem = () => {
@@ -57,28 +90,6 @@ export default function ItineraryView({
     setNoteText("");
   };
 
-  // Handle both named colors (Tailwind classes) and hex colors
-  const getColorStyle = (color: string): { className?: string; style?: React.CSSProperties } => {
-    if (color.startsWith("#")) {
-      return { style: { backgroundColor: color } };
-    }
-    const colorMap: Record<string, string> = {
-      'blue': 'bg-blue-600',
-      'orange': 'bg-orange-500',
-      'purple': 'bg-purple-600',
-      'red': 'bg-red-600',
-      'green': 'bg-green-600',
-      'yellow': 'bg-yellow-500',
-      'pink': 'bg-pink-500',
-      'indigo': 'bg-indigo-600',
-      'teal': 'bg-teal-600',
-      'cyan': 'bg-cyan-600',
-      'emerald': 'bg-emerald-600',
-      'amber': 'bg-amber-500',
-    };
-    return { className: colorMap[color] || 'bg-blue-600' };
-  };
-
   return (
     <div className="pb-40">
       {/* Checklist */}
@@ -97,16 +108,16 @@ export default function ItineraryView({
           )}
         </div>
         <div className="space-y-2">
-          {checklist.map(item => (
+          {checklist.map((item) => (
             <div key={item.id} className="flex items-center p-2 rounded-lg hover:bg-slate-50 transition-colors group">
               <div
-                className={`w-5 h-5 rounded border flex items-center justify-center mr-3 transition-colors cursor-pointer ${item.done ? 'bg-blue-700 border-blue-700' : 'border-slate-300'}`}
+                className={`w-5 h-5 rounded border flex items-center justify-center mr-3 transition-colors cursor-pointer ${item.done ? "bg-blue-700 border-blue-700" : "border-slate-300"}`}
                 onClick={() => onToggleCheck(item.id)}
               >
                 {item.done && <Check className="text-white w-3 h-3" />}
               </div>
               <span
-                className={`text-sm flex-1 transition-all cursor-pointer ${item.done ? 'text-slate-400 line-through' : 'text-slate-700'}`}
+                className={`text-sm flex-1 transition-all cursor-pointer ${item.done ? "text-slate-400 line-through" : "text-slate-700"}`}
                 onClick={() => onToggleCheck(item.id)}
               >
                 {item.text}
@@ -151,6 +162,7 @@ export default function ItineraryView({
       <div className="relative pl-6 space-y-8">
         {data.map((stop, index) => {
           const colorStyle = getColorStyle(stop.color);
+          const safeImageSrc = sanitizeImageUrl(stop.imageUrl) ?? DEFAULT_FALLBACK_IMAGE_URL;
           const deepLinkParams = {
             address: stop.address,
             lat: stop.coordinates?.lat,
@@ -170,7 +182,7 @@ export default function ItineraryView({
 
               {/* Timeline Node */}
               <div
-                className={`absolute left-[-25px] top-0 w-12 h-12 text-white rounded-full flex items-center justify-center font-bold text-lg shadow-lg border-4 border-white ring-1 ring-slate-100 ${colorStyle.className || ''}`}
+                className={`absolute left-[-25px] top-0 w-12 h-12 text-white rounded-full flex items-center justify-center font-bold text-lg shadow-lg border-4 border-white ring-1 ring-slate-100 ${colorStyle.className || ""}`}
                 style={colorStyle.style}
               >
                 {index + 1}
@@ -180,19 +192,25 @@ export default function ItineraryView({
               <div className="group transition-transform active:scale-[0.99] duration-200">
                 {/* Image */}
                 <div className="h-32 w-full bg-slate-200 relative rounded-t-2xl overflow-hidden">
+                  {/* Intentionally render pre-sanitized Pexels URLs directly without exposing /_next/image proxy */}
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
-                    src={stop.imageUrl || `https://images.pexels.com/photos/1271619/pexels-photo-1271619.jpeg?auto=compress&cs=tinysrgb&w=800&h=400&fit=crop`}
+                    src={safeImageSrc}
                     alt={stop.title}
                     className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                     onError={(e) => {
-                      (e.target as HTMLImageElement).src = 'https://images.pexels.com/photos/1271619/pexels-photo-1271619.jpeg?auto=compress&cs=tinysrgb&w=800&h=400&fit=crop';
+                      if (e.currentTarget.src !== DEFAULT_FALLBACK_IMAGE_URL) {
+                        e.currentTarget.src = DEFAULT_FALLBACK_IMAGE_URL;
+                      }
                     }}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent"></div>
 
                   {/* Time badge */}
                   <div className="absolute top-3 right-3">
-                    <span className="bg-black/40 backdrop-blur-md px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide text-white border border-white/10">{stop.time}</span>
+                    <span className="bg-black/40 backdrop-blur-md px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide text-white border border-white/10">
+                      {stop.time}
+                    </span>
                   </div>
 
                   {/* Reorder buttons */}
@@ -296,7 +314,7 @@ export default function ItineraryView({
                   {/* Action Buttons - 4 column grid */}
                   <div className="grid grid-cols-4 gap-2">
                     <button
-                      onClick={() => copyAddress(stop.address)}
+                      onClick={() => void copyAddress(stop.address)}
                       className="flex flex-col items-center justify-center py-2.5 bg-slate-100 hover:bg-slate-200 rounded-xl text-slate-700 transition active:scale-95"
                     >
                       <Copy className="w-4 h-4 mb-1" />

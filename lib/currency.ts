@@ -1,9 +1,15 @@
 /**
- * Currency conversion utilities
- * Uses free exchangerate-api.com endpoint
+ * Currency conversion utilities.
+ * Uses free exchangerate-api.com endpoint via Layer-0 HTTP guard + Zod validation.
  */
 
-import { CurrencyInfo } from "@/types";
+import { z } from "zod";
+import { fetchExternalJson } from "@/lib/primitives/http";
+import type { CurrencyInfo } from "@/types";
+
+const EXCHANGE_RATE_ALLOWED_HOSTS = ["api.exchangerate-api.com"] as const;
+const EXCHANGE_RATE_TIMEOUT_MS = 8000;
+const EXCHANGE_RATE_MAX_BYTES = 128 * 1024;
 
 // Common currencies with their info
 export const CURRENCIES: Record<string, { symbol: string; name: string }> = {
@@ -39,6 +45,7 @@ export const CURRENCIES: Record<string, { symbol: string; name: string }> = {
   TRY: { symbol: "\u20BA", name: "Turkish Lira" },
   ILS: { symbol: "\u20AA", name: "Israeli Shekel" },
   EGP: { symbol: "\u00A3", name: "Egyptian Pound" },
+  MAD: { symbol: "DH", name: "Moroccan Dirham" },
   ARS: { symbol: "$", name: "Argentine Peso" },
   CLP: { symbol: "$", name: "Chilean Peso" },
   COP: { symbol: "$", name: "Colombian Peso" },
@@ -92,55 +99,85 @@ export const CITY_CURRENCIES: Record<string, string> = {
   "cairo": "EGP", "marrakech": "MAD",
 };
 
-interface ExchangeRateResponse {
-  rates: Record<string, number>;
-}
+const ExchangeRateResponseSchema = z.object({
+  rates: z.record(
+    z.string(),
+    z.number().refine((n) => Number.isFinite(n) && n > 0, {
+      message: "Exchange rate must be positive and finite",
+    })
+  ),
+});
 
 let cachedRates: Record<string, number> | null = null;
 let cacheTimestamp = 0;
-const CACHE_DURATION = 3600000; // 1 hour
+const CACHE_DURATION = 3_600_000; // 1 hour
 
 /**
- * Fetch exchange rates (cached for 1 hour)
+ * Reset in-memory exchange-rate cache (useful for deterministic testing).
  */
-async function fetchRates(): Promise<Record<string, number>> {
+export function clearCurrencyCache(): void {
+  cachedRates = null;
+  cacheTimestamp = 0;
+}
+
+/**
+ * Fetch exchange rates (cached for 1 hour) through Layer-0 HTTP guard.
+ */
+async function fetchRates(signal?: AbortSignal): Promise<Record<string, number>> {
   const now = Date.now();
   if (cachedRates && now - cacheTimestamp < CACHE_DURATION) {
     return cachedRates;
   }
 
-  try {
-    // Using exchangerate-api.com free tier (no API key needed for basic rates)
-    const response = await fetch("https://api.exchangerate-api.com/v4/latest/USD");
-    const data: ExchangeRateResponse = await response.json();
-    cachedRates = data.rates;
-    cacheTimestamp = now;
-    return cachedRates;
-  } catch (error) {
-    console.error("Exchange rate fetch error:", error);
-    return cachedRates || {};
+  const result = await fetchExternalJson("https://api.exchangerate-api.com/v4/latest/USD", {
+    allowedHosts: EXCHANGE_RATE_ALLOWED_HOSTS,
+    timeoutMs: EXCHANGE_RATE_TIMEOUT_MS,
+    maxBytes: EXCHANGE_RATE_MAX_BYTES,
+    signal,
+  });
+
+  if (!result.ok) {
+    return cachedRates ?? {};
   }
+
+  const parsed = ExchangeRateResponseSchema.safeParse(result.data);
+  if (!parsed.success) {
+    return cachedRates ?? {};
+  }
+
+  cachedRates = parsed.data.rates;
+  cacheTimestamp = now;
+  return cachedRates;
 }
 
 /**
- * Get currency code for a city
+ * Get currency code for a city.
  */
 export function getCurrencyForCity(city: string): string {
   const normalizedCity = city.toLowerCase().trim();
-  return CITY_CURRENCIES[normalizedCity] || "USD";
+  if (CITY_CURRENCIES[normalizedCity]) {
+    return CITY_CURRENCIES[normalizedCity];
+  }
+  // Support "Tokyo, Japan" formatted inputs from autocomplete
+  const primarySegment = normalizedCity.split(",")[0]?.trim() ?? "";
+  return CITY_CURRENCIES[primarySegment] || "USD";
 }
 
 /**
- * Get currency info for a city
+ * Get currency info for a city.
  */
-export async function getCurrencyInfo(city: string): Promise<CurrencyInfo | null> {
+export async function getCurrencyInfo(
+  city: string,
+  signal?: AbortSignal
+): Promise<CurrencyInfo | null> {
   const code = getCurrencyForCity(city);
   const currencyData = CURRENCIES[code];
 
   if (!currencyData) return null;
 
-  const rates = await fetchRates();
-  const rate = rates[code] || 1;
+  const rates = await fetchRates(signal);
+  const rawRate = rates[code];
+  const rate = typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
 
   return {
     code,
@@ -151,31 +188,38 @@ export async function getCurrencyInfo(city: string): Promise<CurrencyInfo | null
 }
 
 /**
- * Convert amount between currencies
+ * Convert amount between currencies safely.
  */
 export async function convertCurrency(
   amount: number,
   fromCurrency: string,
-  toCurrency: string
+  toCurrency: string,
+  signal?: AbortSignal
 ): Promise<number> {
-  const rates = await fetchRates();
-  const fromRate = rates[fromCurrency] || 1;
-  const toRate = rates[toCurrency] || 1;
+  if (!Number.isFinite(amount) || amount < 0) {
+    return 0;
+  }
+  const rates = await fetchRates(signal);
+  const rawFrom = rates[fromCurrency];
+  const rawTo = rates[toCurrency];
+  const fromRate = typeof rawFrom === "number" && Number.isFinite(rawFrom) && rawFrom > 0 ? rawFrom : 1;
+  const toRate = typeof rawTo === "number" && Number.isFinite(rawTo) && rawTo > 0 ? rawTo : 1;
 
-  // Convert to USD first, then to target currency
   const usdAmount = amount / fromRate;
   return usdAmount * toRate;
 }
 
 /**
- * Format currency amount
+ * Format currency amount.
  */
 export function formatCurrency(amount: number, currencyCode: string): string {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
   const currency = CURRENCIES[currencyCode];
+  const zeroDecimals = currencyCode === "JPY" || currencyCode === "KRW";
   const formatted = new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: currencyCode === "JPY" || currencyCode === "KRW" ? 0 : 2,
-    maximumFractionDigits: currencyCode === "JPY" || currencyCode === "KRW" ? 0 : 2,
-  }).format(amount);
+    minimumFractionDigits: zeroDecimals ? 0 : 2,
+    maximumFractionDigits: zeroDecimals ? 0 : 2,
+  }).format(safeAmount);
 
   return `${currency?.symbol || ""}${formatted}`;
 }

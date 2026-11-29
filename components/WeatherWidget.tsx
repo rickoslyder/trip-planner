@@ -2,8 +2,9 @@
 
 import { useState, useEffect } from "react";
 import { Cloud, Sun, CloudRain, Snowflake, CloudLightning, CloudFog, Wind, Droplets, Clock } from "lucide-react";
-import { WeatherData } from "@/types";
+import { formatForecastWeekday } from "@/lib/primitives/safe-json";
 import { getLocalTime, getTimeDifference } from "@/lib/weather";
+import type { WeatherData } from "@/types";
 
 interface Props {
   weather: WeatherData | null;
@@ -23,22 +24,33 @@ const WEATHER_ICONS: Record<string, React.ReactNode> = {
 };
 
 export default function WeatherWidget({ weather, city, timezone }: Props) {
-  const [localTime, setLocalTime] = useState<string>("");
-  const [timeDiff, setTimeDiff] = useState<string>("");
+  const [clockState, setClockState] = useState<{
+    timezone: string | null;
+    localTime: string;
+    timeDiff: string;
+  }>({ timezone: null, localTime: "", timeDiff: "" });
 
   useEffect(() => {
-    if (!timezone) return;
+    if (!timezone) {
+      return;
+    }
 
     const updateTime = () => {
-      setLocalTime(getLocalTime(timezone));
-      setTimeDiff(getTimeDifference(timezone));
+      setClockState({
+        timezone,
+        localTime: getLocalTime(timezone),
+        timeDiff: getTimeDifference(timezone),
+      });
     };
 
     updateTime();
-    const interval = setInterval(updateTime, 60000); // Update every minute
+    const interval = setInterval(updateTime, 60_000);
 
     return () => clearInterval(interval);
   }, [timezone]);
+
+  const localTime = timezone && clockState.timezone === timezone ? clockState.localTime : "";
+  const timeDiff = timezone && clockState.timezone === timezone ? clockState.timeDiff : "";
 
   if (!weather) {
     return (
@@ -62,10 +74,12 @@ export default function WeatherWidget({ weather, city, timezone }: Props) {
           <p className="text-blue-100 text-sm">{weather.condition}</p>
         </div>
         <div className="text-right">
-          <div className="flex items-center gap-1 text-blue-100 text-xs mb-1">
-            <Clock className="w-3 h-3" />
-            <span>{localTime}</span>
-          </div>
+          {localTime && (
+            <div className="flex items-center gap-1 text-blue-100 text-xs mb-1">
+              <Clock className="w-3 h-3" />
+              <span>{localTime}</span>
+            </div>
+          )}
           {timeDiff && (
             <p className="text-blue-200 text-[10px]">{timeDiff}</p>
           )}
@@ -90,7 +104,7 @@ export default function WeatherWidget({ weather, city, timezone }: Props) {
       {/* 5-Day Forecast */}
       <div className="grid grid-cols-5 gap-2">
         {weather.forecast.map((day, index) => {
-          const dayName = new Date(day.date).toLocaleDateString("en-US", { weekday: "short" });
+          const dayName = formatForecastWeekday(day.date);
           return (
             <div key={index} className="text-center">
               <p className="text-[10px] text-blue-200 mb-1">{dayName}</p>
